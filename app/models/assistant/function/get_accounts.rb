@@ -19,13 +19,14 @@ class Assistant::Function::GetAccounts < Assistant::Function
         variable-rate loan's recorded rate changes have moved it,
         `base_interest_rate` is the rate the loan started at.
 
-        For a fixed-rate loan, `monthly_payment` is the contracted repayment,
-        still reported after the term has ended. For a variable-rate loan it is
-        the next scheduled repayment on or after `as_of_date`, already sized at
-        every change recorded to take effect by that payment, so it can reflect
-        a change `interest_rate` does not show yet. It is absent once every
-        scheduled payment is past. A change the user has not recorded is not
-        reflected in either field.
+        For a fixed-rate annuity loan, `monthly_payment` is the contracted
+        repayment, still reported after the term has ended. For a variable-rate
+        loan, or one with `repayment_type` "linear" (constant principal, so the
+        payment falls every month), it is the next scheduled repayment on or
+        after `as_of_date`, already sized at every change recorded to take
+        effect by that payment, so it can reflect a change `interest_rate` does
+        not show yet. It is absent once every scheduled payment is past. A
+        change the user has not recorded is not reflected in either field.
 
         Note on `terms.available_credit`: providers disagree on its meaning
         (some report the credit limit, others the remaining credit), so confirm
@@ -129,6 +130,7 @@ class Assistant::Function::GetAccounts < Assistant::Function
         interest_rate: interest_rate,
         base_interest_rate: (loan.interest_rate if loan.interest_rate != interest_rate),
         rate_type: loan.rate_type,
+        repayment_type: loan.repayment_type,
         term_months: loan.term_months,
         monthly_payment: monthly_payment&.amount,
         monthly_payment_formatted: monthly_payment&.format,
@@ -137,13 +139,12 @@ class Assistant::Function::GetAccounts < Assistant::Function
       }.compact
     end
 
-    # Loan#monthly_payment stays nil for a variable loan, which has no single
-    # contracted repayment. It always has the next one, though, sized at every
-    # change recorded before it, and that is what the Overview tab quotes. Nil
-    # when there is no schedule or it has run out, so the key is omitted rather
-    # than reported as zero.
+    # Loan#monthly_payment stays nil for a variable or linear loan, which has no
+    # single contracted repayment. It always has the next one, though, and that
+    # is what the Overview tab quotes. Nil when there is no schedule or it has
+    # run out, so the key is omitted rather than reported as zero.
     def payment_in_force(loan, as_of_date)
-      return loan.monthly_payment unless loan.variable_rate_type?
+      return loan.monthly_payment unless loan.varying_payment?
 
       loan.amortization_schedule&.payment_in_force(as_of_date)
     end

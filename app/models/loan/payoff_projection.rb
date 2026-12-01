@@ -183,12 +183,19 @@ class Loan
       # its own repayment. Past the last row -- unreachable today, since the
       # projection stops at the original maturity -- the last amount holds.
       #
+      # A linear loan's contract fixes the principal, not the payment: the
+      # lender charges interest on the balance actually owed. So the row's
+      # principal is paid with THIS period's interest, and a borrower who is
+      # ahead keeps repaying the contracted principal and finishes sooner, as
+      # under an annuity.
+      #
       # Plus the period's extra, when there is one. The simulator settles the
       # final period at whatever the balance needs, so an extra larger than
       # what is left is never overpaid.
-      def scheduled_payment_for(index:, **)
+      def scheduled_payment_for(index:, interest:, **)
         row = remaining_scheduled_payments[index] || remaining_scheduled_payments.last
-        row.payment.amount + extra_for(index)
+        contracted = loan.linear_repayment? ? row.principal.amount + interest : row.payment.amount
+        contracted + extra_for(index)
       end
 
       # The extra paid in period `index`. Monthly: one extra, every period.

@@ -94,6 +94,22 @@ class Insight::Generators::LoanRepaymentChangeGeneratorTest < ActiveSupport::Tes
     assert_empty generate
   end
 
+  # At 60% a year a linear payment falls by more than 3% a month near the end
+  # of the term. That is the schedule working as agreed, not a change to warn of.
+  test "a linear loan's falling payment is not a change" do
+    @account.loan.update!(rate_type: "fixed", variable_rate_schedule: {}, repayment_type: "linear",
+                          interest_rate: 60, term_months: 13, start_date: Date.new(2025, 12, 10))
+
+    assert_empty generate
+  end
+
+  test "a rate change on a linear loan is still flagged" do
+    @account.loan.update!(repayment_type: "linear", interest_rate: 3.0, term_months: 300,
+                          variable_rate_schedule: { "2026-11-10" => "9.0" })
+
+    assert_equal "loan_payment_change.up", generate.sole.template_key
+  end
+
   test "a loan without the terms to build a schedule produces nothing" do
     @account.loan.update!(term_months: nil)
 

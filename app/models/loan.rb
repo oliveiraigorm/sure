@@ -62,9 +62,12 @@ class Loan < ApplicationRecord
   # schedule: such a loan does not HAVE a single monthly payment, and quoting
   # the one it opened with would be a stale figure presented as a current one.
   # Answering it properly means re-amortising today's balance at today's rate,
-  # which needs the projection this engine does not yet carry.
+  # which needs the projection this engine does not yet carry. Nil for linear
+  # repayment too, whose payment falls every period: callers quote the
+  # schedule's payment in force instead (see #varying_payment?).
   def monthly_payment
     return nil if term_months.nil? || interest_rate.nil? || rate_type.nil? || rate_type != FIXED_RATE_TYPE
+    return nil if linear_repayment?
     # Non-positive, not just zero: `amortizable?` rejects both, so anything that
     # slips past here would fall through to a nil schedule instead of a payment.
     return Money.new(0, account.currency) if original_balance.amount <= 0 || term_months <= 0
@@ -412,12 +415,28 @@ class Loan < ApplicationRecord
   DAY_COUNT_CONVENTIONS = Simulator::DAY_COUNT_CONVENTIONS.map(&:to_s).freeze
   DEFAULT_DAY_COUNT_CONVENTION = Simulator::DEFAULT_DAY_COUNT_CONVENTION.to_s
 
+  REPAYMENT_TYPES = Simulator::REPAYMENT_TYPES.map(&:to_s).freeze
+  DEFAULT_REPAYMENT_TYPE = Simulator::DEFAULT_REPAYMENT_TYPE.to_s
+
   # The columns AmortizationSchedule.for reads from the loan itself. Assigning
   # any of them drops the memoised schedule, as reload does, so a read after the
   # change answers with the new terms rather than the ones it was built from.
-  SCHEDULE_INPUTS = %i[interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention].freeze
+  SCHEDULE_INPUTS = %i[interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention repayment_type].freeze
 
   validates :day_count_convention, inclusion: { in: DAY_COUNT_CONVENTIONS }
+  validates :repayment_type, inclusion: { in: REPAYMENT_TYPES }
+
+  # Constant principal plus each period's interest (SAC), rather than one level
+  # payment.
+  def linear_repayment?
+    repayment_type == "linear"
+  end
+
+  # Whether the loan has no single monthly payment to quote: a variable rate
+  # re-sizes it, and linear repayment lowers it every period.
+  def varying_payment?
+    variable_rate_type? || linear_repayment?
+  end
 
   SCHEDULE_INPUTS.each do |input|
     define_method(:"#{input}=") do |value|

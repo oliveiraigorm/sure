@@ -1,9 +1,11 @@
-# Builds a constant-payment ("French") amortisation schedule for a loan.
+# Builds the contracted amortisation schedule for a loan.
 #
-# Each period charges interest on the outstanding principal and applies the
-# remainder of the level payment to principal, so the principal/interest split
-# shifts over the life of the loan. This is the standard system for European
-# mortgages and for most US fixed-rate loans.
+# Each period charges interest on the outstanding principal. Under the default
+# annuity repayment ("French") the payment is level and the remainder after
+# interest goes to principal, so the split shifts over the life of the loan --
+# the standard system for most European mortgages and US fixed-rate loans.
+# Under linear repayment (constant principal; SAC in Brazil) each period repays
+# the same principal plus that period's interest, so the payment falls.
 #
 # All arithmetic runs in BigDecimal and every payment is rounded to the
 # currency's precision, exactly as a lender's own table does. The final payment
@@ -30,7 +32,8 @@ class Loan::AmortizationSchedule
         start_date: loan.origination_date,
         currency: loan.account.currency,
         rate_resolver: (Loan::RateResolver.for(loan) if loan.variable_rate_type?),
-        day_count_convention: loan.day_count_convention
+        day_count_convention: loan.day_count_convention,
+        repayment_type: loan.repayment_type
       )
     end
   end
@@ -39,7 +42,8 @@ class Loan::AmortizationSchedule
   # simulator. Omitted, the schedule runs at one rate for its whole life, which
   # is what a fixed loan does.
   def initialize(principal:, annual_rate:, term_months:, start_date:, currency:, rate_resolver: nil,
-                 day_count_convention: Loan::Simulator::DEFAULT_DAY_COUNT_CONVENTION)
+                 day_count_convention: Loan::Simulator::DEFAULT_DAY_COUNT_CONVENTION,
+                 repayment_type: Loan::Simulator::DEFAULT_REPAYMENT_TYPE)
     @currency = currency
     # Rounded to the currency at the door. A balance carrying more fractional
     # units than the currency has -- `first_valuation_amount` is decimal(19,4)
@@ -53,6 +57,19 @@ class Loan::AmortizationSchedule
     @start_date = start_date
     @rate_resolver = rate_resolver
     @day_count_convention = day_count_convention
+    @repayment_type = (repayment_type.presence || Loan::Simulator::DEFAULT_REPAYMENT_TYPE).to_sym
+  end
+
+  def linear?
+    @repayment_type == :linear
+  end
+
+  # True when the payment is not one figure for the whole term: a linear
+  # schedule's falls every period, and a re-amortising one is re-sized part-way
+  # through. Views use it to label the first payment as an opening one rather
+  # than "the" monthly payment.
+  def varying_payment?
+    linear? || re_amortising?
   end
 
   # True when this schedule re-amortises part-way through, i.e. the repayment
@@ -86,7 +103,7 @@ class Loan::AmortizationSchedule
   # The level payment the schedule opens with. The last payment can differ by
   # a few cents, and on a re-amortising loan every payment after a rate change
   # differs too -- read them off #payments when the exact figures matter, and
-  # see #re_amortising? before presenting this as "the" monthly payment.
+  # see #varying_payment? before presenting this as "the" monthly payment.
   def periodic_payment
     # Read off the first simulated payment rather than re-deriving it from the
     # base rate. A rate change effective ON the first payment date already
@@ -146,7 +163,8 @@ class Loan::AmortizationSchedule
           accrual_rate_for: @rate_resolver ? @rate_resolver.method(:accrual_rate_for) : ->(_date) { annual_rate },
           re_amortisation_events: @rate_resolver&.method(:re_amortisation_events),
           currency_precision: currency_precision,
-          day_count_convention: @day_count_convention
+          day_count_convention: @day_count_convention,
+          repayment_type: @repayment_type
         ).run
       else
         Loan::SimulationResult.new(payments: [], currency_precision: currency_precision)

@@ -77,6 +77,15 @@
       <p class="text-xs text-secondary"><%= t("loans.form.day_count_convention_hint") %></p>
 
       <div class="flex items-center gap-2">
+        <%# Level payments are what every existing loan was built on, so the
+            default changes nothing about the schedule. %>
+        <%= loan_form.select :repayment_type,
+                           loan_repayment_type_options,
+                           { label: t("loans.form.repayment_type") } %>
+      </div>
+      <p class="text-xs text-secondary"><%= t("loans.form.repayment_type_hint") %></p>
+
+      <div class="flex items-center gap-2">
         <%# The premium many lenders quote beside the instalment. Charged
             alongside it rather than inside it, so it moves the loan's total
             cost without moving its repayment. %>

@@ -55,6 +55,36 @@ class Loan::PayoffProjectionTest < ActiveSupport::TestCase
     assert_operator projection.months_saved, :>, 0
   end
 
+  # A linear contract fixes the principal, and interest is charged on what is
+  # actually owed. A borrower who is ahead keeps repaying the contracted
+  # principal, pays less interest each month, and finishes early.
+  test "a linear loan ahead of schedule repays the contracted principal and finishes early" do
+    loan = build_loan(term_months: 24, repayment_type: "linear")
+    loan.account.update!(balance: scheduled_balance_at(loan, @today) - 50_000)
+
+    projection = loan.payoff_projection(as_of: @today)
+    schedule_by_date = loan.amortization_schedule.payments.index_by(&:date)
+
+    projection.payments[0..-2].each do |payment|
+      contracted = schedule_by_date.fetch(payment[:payment_date])
+      assert_equal contracted.principal.amount, payment[:principal_payment]
+      assert_operator payment[:interest_payment], :<, contracted.interest.amount
+    end
+    assert projection.converged?
+    assert_operator projection.months_saved, :>, 0
+    assert_operator projection.interest_saved.amount, :>, 0
+  end
+
+  test "a linear loan on contract projects the schedule it is already on" do
+    loan = build_loan(term_months: 24, repayment_type: "linear")
+    loan.account.update!(balance: scheduled_balance_at(loan, @today))
+
+    projection = loan.payoff_projection(as_of: @today)
+
+    assert_equal loan.amortization_schedule.payoff_date, projection.payoff_date
+    assert_equal 0, projection.months_saved
+  end
+
   # A variable loan's CONTRACT resizes the repayment at each rate change, and
   # the projection follows the schedule's own resized figure -- not one
   # re-derived from the balance in front of it.
@@ -442,14 +472,16 @@ class Loan::PayoffProjectionTest < ActiveSupport::TestCase
     # the amount borrowed. `Loan#original_balance` reads it; without it the
     # principal follows whatever the current balance is later set to, and a
     # schedule read after a balance update would amortise a different loan.
-    def build_loan(term_months:, rate_type: "fixed", interest_rate: 6, day_count_convention: "thirty_360")
+    def build_loan(term_months:, rate_type: "fixed", interest_rate: 6, day_count_convention: "thirty_360",
+                   repayment_type: "annuity")
       account = Account.create!(
         family: @family, name: "Loan #{SecureRandom.hex(4)}",
         balance: 500_000, currency: "USD",
         accountable: Loan.new(subtype: "mortgage", interest_rate: interest_rate,
                               term_months: term_months, rate_type: rate_type,
                               start_date: Date.new(2026, 1, 1),
-                              day_count_convention: day_count_convention)
+                              day_count_convention: day_count_convention,
+                              repayment_type: repayment_type)
       )
       account.entries.create!(
         date: Date.new(2026, 1, 1), name: "Opening balance", amount: 500_000, currency: "USD",

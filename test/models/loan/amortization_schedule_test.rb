@@ -131,15 +131,48 @@ class Loan::AmortizationScheduleTest < ActiveSupport::TestCase
     assert_nil Loan::AmortizationSchedule.for(loan)
   end
 
+  test "a linear schedule repays constant principal and its payment falls" do
+    schedule = build_schedule(principal: 420_000, annual_rate: 12, term_months: 420, repayment_type: "linear")
+    first, second = schedule.payments.first(2)
+
+    assert_equal BigDecimal("1000"), first.principal.amount
+    assert_equal BigDecimal("4200"), first.interest.amount
+    assert_equal BigDecimal("5200"), first.payment.amount
+    assert_equal BigDecimal("5190"), second.payment.amount
+    assert_equal BigDecimal("420000"), schedule.payments.sum(BigDecimal(0)) { |payment| payment.principal.amount }
+    assert_equal BigDecimal("0"), schedule.payments.last.ending_balance.amount
+    assert_equal first.payment, schedule.periodic_payment
+  end
+
+  test "a linear schedule pays less interest than an annuity over the same term" do
+    linear = build_schedule(repayment_type: "linear")
+    annuity = build_schedule
+
+    assert_operator linear.total_interest, :<, annuity.total_interest
+  end
+
+  test "only a linear or re-amortising schedule has a varying payment" do
+    assert build_schedule(repayment_type: "linear").varying_payment?
+    assert_not build_schedule.varying_payment?
+  end
+
+  test "a loan's repayment type reaches its schedule" do
+    account = loan_account(interest_rate: 6, term_months: 12, rate_type: "fixed", initial_balance: 12_000,
+                           start_date: Date.new(2026, 1, 1), repayment_type: "linear")
+
+    assert account.loan.amortization_schedule.linear?
+  end
+
   private
     def build_schedule(principal: 500_000, annual_rate: 3.5, term_months: 360,
-                       start_date: Date.new(2026, 1, 1), currency: "USD")
+                       start_date: Date.new(2026, 1, 1), currency: "USD", repayment_type: "annuity")
       Loan::AmortizationSchedule.new(
         principal: principal,
         annual_rate: annual_rate,
         term_months: term_months,
         start_date: start_date,
-        currency: currency
+        currency: currency,
+        repayment_type: repayment_type
       )
     end
 

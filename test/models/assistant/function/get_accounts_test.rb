@@ -134,6 +134,16 @@ class Assistant::Function::GetAccountsTest < ActiveSupport::TestCase
     assert_equal base_payment, terms[:monthly_payment]
   end
 
+  test "reports the next scheduled repayment for a linear loan, whose payment falls every month" do
+    loan = accounts(:loan).loan
+    loan.update!(repayment_type: "linear")
+
+    terms = @fn.call[:accounts].find { |a| a[:id] == accounts(:loan).id }[:terms]
+
+    assert_equal "linear", terms[:repayment_type]
+    assert_equal loan.reload.amortization_schedule.payment_in_force(Date.current).amount, terms[:monthly_payment]
+  end
+
   test "omits monthly_payment for a variable-rate loan whose schedule has run out rather than reporting zero" do
     accounts(:loan).loan.update!(rate_type: "variable", term_months: 12, start_date: Date.current - 3.years)
 

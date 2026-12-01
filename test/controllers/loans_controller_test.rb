@@ -411,6 +411,24 @@ class LoansControllerTest < ActionDispatch::IntegrationTest
                  "the controller filtered out the convention the user chose"
   end
 
+  test "the repayment type chosen on the form is saved and labelled from the locale" do
+    get edit_loan_path(@account)
+    assert_select "select[name='account[accountable_attributes][repayment_type]'] option[value='linear']",
+                  text: I18n.t("loans.form.repayment_type_linear")
+
+    patch loan_path(@account), params: {
+      account: {
+        accountable_attributes: {
+          id: @account.accountable_id,
+          repayment_type: "linear"
+        }
+      }
+    }
+
+    assert_equal "linear", @account.loan.reload.repayment_type,
+                 "the controller filtered out the repayment type the user chose"
+  end
+
   test "saving principal_only_transfers queues a balance sync" do
     patch loan_path(@account), params: {
       account: {

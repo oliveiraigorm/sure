@@ -46,4 +46,11 @@ module LoansHelper
       [ t("loans.form.day_count_convention_#{convention}", raise: true), convention ]
     end
   end
+
+  # Built from the model constant for the same reason as the day-count options.
+  def loan_repayment_type_options
+    Loan::REPAYMENT_TYPES.map do |type|
+      [ t("loans.form.repayment_type_#{type}", raise: true), type ]
+    end
+  end
 end

@@ -13,6 +13,10 @@ pt-BR:
       day_count_convention_actual_actual: Real/real
       day_count_convention_hint: Como o seu credor mede cada período em relação ao ano. Real/365 cobra conforme o número de dias do mês e é o padrão nos financiamentos imobiliários do Reino Unido e da Austrália. 30/360 cobra um doze avos fixo, a base que o Sure sempre usou.
       day_count_convention_thirty_360: 30/360 (um doze avos fixo)
+      repayment_type: Sistema de amortização
+      repayment_type_annuity: Tabela Price (parcelas iguais)
+      repayment_type_hint: Na Tabela Price a parcela é a mesma durante todo o prazo. No SAC a amortização é a mesma todo mês e os juros incidem sobre o saldo, então a parcela diminui com o tempo.
+      repayment_type_linear: SAC (amortização constante)
       rate_type: Tipo de taxa
       term_months: Prazo (meses)
       term_months_placeholder: '360'

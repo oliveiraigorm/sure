@@ -96,6 +96,48 @@ class LoanTest < ActiveSupport::TestCase
     assert_not loan_account.loan.amortizable?
   end
 
+  test "a linear loan has a falling payment rather than a single monthly payment" do
+    account = Account.create! \
+      family: families(:dylan_family),
+      name: "SAC Mortgage",
+      balance: 500000,
+      currency: "USD",
+      accountable: Loan.create!(subtype: "mortgage", interest_rate: 3.5, term_months: 360, rate_type: "fixed",
+                                repayment_type: "linear")
+
+    assert account.loan.linear_repayment?
+    assert account.loan.varying_payment?
+    assert_nil account.loan.monthly_payment
+    assert_operator account.loan.amortization_schedule.payments.last.payment, :<,
+      account.loan.amortization_schedule.payments.first.payment
+  end
+
+  test "repayment type defaults to annuity and rejects unknown values" do
+    loan = Loan.new(subtype: "mortgage")
+
+    assert_equal "annuity", loan.repayment_type
+    assert_not loan.varying_payment?
+
+    loan.repayment_type = "balloon"
+    assert_not loan.valid?
+    assert loan.errors.added?(:repayment_type, :inclusion, value: "balloon")
+  end
+
+  test "changing the repayment type rebuilds the memoised schedule" do
+    account = Account.create! \
+      family: families(:dylan_family),
+      name: "Mortgage",
+      balance: 500000,
+      currency: "USD",
+      accountable: Loan.create!(subtype: "mortgage", interest_rate: 3.5, term_months: 360, rate_type: "fixed")
+    loan = account.loan
+    assert_not loan.amortization_schedule.linear?
+
+    loan.repayment_type = "linear"
+
+    assert loan.amortization_schedule.linear?
+  end
+
   # Reversed in part by #104: a variable loan now has a schedule. It still has
   # no single monthly payment, because it does not have one -- quoting the
   # payment it opened with would present a stale figure as a current one.

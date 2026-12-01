@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_27_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -1620,6 +1620,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_27_120000) do
     t.jsonb "locked_attributes", default: {}
     t.boolean "principal_only_transfers", default: false, null: false
     t.string "rate_type"
+    t.string "repayment_type", default: "annuity", null: false
     t.date "start_date"
     t.string "subtype"
     t.integer "term_months"
@@ -1629,6 +1630,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_27_120000) do
     t.check_constraint "down_payment IS NULL OR down_payment >= 0::numeric", name: "chk_loans_down_payment_non_negative"
     t.check_constraint "insurance_rate IS NULL OR insurance_rate >= 0::numeric", name: "chk_loans_insurance_rate_non_negative"
     t.check_constraint "insurance_rate_type IS NULL OR (insurance_rate_type::text = ANY (ARRAY['level_term'::character varying::text, 'decreasing_life'::character varying::text]))", name: "chk_loans_insurance_rate_type"
+    t.check_constraint "repayment_type::text = ANY (ARRAY['annuity'::character varying::text, 'linear'::character varying::text])", name: "chk_loans_repayment_type"
   end
 
   create_table "lunchflow_accounts", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|

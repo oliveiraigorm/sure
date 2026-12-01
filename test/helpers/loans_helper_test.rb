@@ -14,6 +14,16 @@ class LoansHelperTest < ActionView::TestCase
     end
   end
 
+  test "every repayment type the engine offers has a label" do
+    options = loan_repayment_type_options
+
+    assert_equal Loan::REPAYMENT_TYPES, options.map(&:last)
+    options.each do |label, value|
+      assert label.present?, "#{value} has no label"
+      assert_no_match(/translation missing/, label)
+    end
+  end
+
   # The helper is built from the model constant precisely so a convention the
   # engine gains cannot be offered without a label. That promise rests on
   # `raise: true`: `raise_on_missing_translations` is not enabled in

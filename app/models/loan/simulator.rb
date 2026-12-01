@@ -64,6 +64,20 @@ class Loan
     DAY_COUNT_CONVENTIONS = %i[thirty_360 actual_365 actual_actual].freeze
     DEFAULT_DAY_COUNT_CONVENTION = :thirty_360
 
+    # How each repayment is split between principal and interest:
+    #
+    #   :annuity  one level payment; the principal part grows as the interest
+    #             falls (French / Price amortisation)
+    #   :linear   the same principal every period -- the balance over the
+    #             periods left -- plus that period's interest, so the payment
+    #             falls over the life of the loan (constant principal, SAC)
+    #
+    # Under :linear the payment strategies apply to the principal part: a rate
+    # change does not move it, :reamortize re-sizes it from the balance in
+    # front of it, and :hold keeps the first figure.
+    REPAYMENT_TYPES = %i[annuity linear].freeze
+    DEFAULT_REPAYMENT_TYPE = :annuity
+
     def initialize(
       starting_balance:,
       accrual_start_date:,
@@ -74,7 +88,8 @@ class Loan
       payment_strategy: :reamortize,
       payment_amount: nil,
       settle_at_schedule_end: true,
-      day_count_convention: DEFAULT_DAY_COUNT_CONVENTION
+      day_count_convention: DEFAULT_DAY_COUNT_CONVENTION,
+      repayment_type: DEFAULT_REPAYMENT_TYPE
     )
       @starting_balance = BigDecimal(starting_balance.to_s)
       @accrual_start_date = accrual_start_date
@@ -95,6 +110,7 @@ class Loan
         end
       @settle_at_schedule_end = settle_at_schedule_end
       @day_count_convention = (day_count_convention || DEFAULT_DAY_COUNT_CONVENTION).to_sym
+      @repayment_type = (repayment_type || DEFAULT_REPAYMENT_TYPE).to_sym
 
       raise ArgumentError, "payment schedule must not be empty" if @payment_schedule.empty?
       if @payment_schedule.length > MAX_PERIODS
@@ -113,12 +129,18 @@ class Loan
               "unsupported day-count convention: #{@day_count_convention.inspect} " \
               "(expected one of #{DAY_COUNT_CONVENTIONS.join(', ')})"
       end
+      unless REPAYMENT_TYPES.include?(@repayment_type)
+        raise ArgumentError,
+              "unsupported repayment type: #{@repayment_type.inspect} " \
+              "(expected one of #{REPAYMENT_TYPES.join(', ')})"
+      end
     end
 
     def run
       balance = @starting_balance
       payments = []
       payment = nil
+      principal_part = nil
       previous_sizing_rate = nil
       (0...@payment_schedule.length).each do |index|
         break if balance <= 0
@@ -153,8 +175,20 @@ class Loan
             index: index,
             balance: balance,
             sizing_rate: sizing_rate,
-            remaining_payments: @payment_schedule.length - index
+            remaining_payments: @payment_schedule.length - index,
+            interest: interest
           ).to_s)
+        elsif @repayment_type == :linear
+          # A supplied amount seeds the principal part, as it seeds the
+          # payment of an annuity. Re-sized from the balance in front of it
+          # every period under :reamortize: with no extra payments that is the
+          # same figure each time, and after one it is what lowers the
+          # instalment rather than the term.
+          principal_part ||= @payment_amount
+          if principal_part.nil? || @payment_strategy == :reamortize
+            principal_part = (balance / (@payment_schedule.length - index)).round(@currency_precision)
+          end
+          payment = principal_part + interest
         else
           # Resize only when the sizing rate actually moves. Recomputing every
           # period would be arithmetically identical while the rate holds, but

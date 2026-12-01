@@ -38,14 +38,30 @@ class Insight::Generators::LoanRepaymentChangeGenerator < Insight::Generator
     # may already be paid: a payment changing on the 10th changes from the one
     # made last month. The final payment is left out, since it only absorbs
     # the schedule's rounding.
+    #
+    # A linear loan's payment falls every month by design, and with a day
+    # count it also moves with the length of the month, so for one only a
+    # change in the rate charged counts.
     def upcoming_change(loan)
-      payments = loan.amortization_schedule&.payments
+      schedule = loan.amortization_schedule
+      payments = schedule&.payments
       return if payments.blank?
 
       horizon = Date.current..(Date.current + HORIZON_DAYS)
       payments[0...-1].each_cons(2).find do |previous, upcoming|
-        horizon.cover?(upcoming.date) && change_pct(previous, upcoming).abs >= MIN_CHANGE_PCT
+        horizon.cover?(upcoming.date) &&
+          (!loan.linear_repayment? || rate_changed?(loan, schedule, previous, upcoming)) &&
+          change_pct(previous, upcoming).abs >= MIN_CHANGE_PCT
       end
+    end
+
+    # Each payment's interest accrues at the rate in force when its period
+    # opened: the previous payment's date, or origination for the first.
+    def rate_changed?(loan, schedule, previous, upcoming)
+      resolver = Loan::RateResolver.for(loan)
+      previous_opened = previous.number == 1 ? schedule.start_date : schedule.payments[previous.number - 2].date
+
+      resolver.accrual_rate_for(previous_opened) != resolver.accrual_rate_for(previous.date)
     end
 
     def change_pct(previous, upcoming)

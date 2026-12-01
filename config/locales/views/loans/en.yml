@@ -17,6 +17,13 @@ en:
         always used.
       day_count_convention_thirty_360: 30/360 (a flat twelfth)
       rate_type: Rate type
+      repayment_type: Repayment type
+      repayment_type_annuity: Annuity (level payments)
+      repayment_type_hint: Annuity keeps one payment for the whole term. Linear
+        repays the same principal every month plus that month's interest, so the
+        payment falls over time (SAC in Brazil, lineaire hypotheek in the
+        Netherlands).
+      repayment_type_linear: Linear (constant principal)
       term_months: Term (months)
       term_months_placeholder: '360'
       none: None

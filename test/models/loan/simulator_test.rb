@@ -255,6 +255,67 @@ class Loan::SimulatorTest < ActiveSupport::TestCase
     assert_match(/has 1201 periods \(2026-02-01 to 2126-02-01\), more than the 1200 allowed/, error.message)
   end
 
+  test "linear repayment repays the same principal every period plus that period's interest" do
+    result = run_simulation(starting_balance: 120_000, rate: 12, repayment_type: :linear)
+
+    assert_equal 12, result.payment_count
+    result.payments.each_with_index do |payment, index|
+      assert_equal BigDecimal("10000"), payment[:principal_payment]
+      assert_equal BigDecimal(1_200 - (100 * index)), payment[:interest_payment]
+      assert_equal payment[:principal_payment] + payment[:interest_payment], payment[:payment_amount]
+    end
+    assert_equal BigDecimal("0"), result.payments.last[:ending_balance]
+  end
+
+  test "linear repayment settles the balance exactly when it does not divide evenly" do
+    result = run_simulation(starting_balance: 1_000, rate: 7.5, repayment_type: :linear)
+
+    assert_equal BigDecimal("83.33"), result.payments.first[:principal_payment]
+    assert_equal BigDecimal("1000"), result.payments.sum(BigDecimal("0")) { |p| p[:principal_payment] }
+    assert_equal BigDecimal("0"), result.payments.last[:ending_balance]
+  end
+
+  # A rate change moves the interest charged, never the principal repaid.
+  test "a rate change does not move a linear loan's principal" do
+    change_date = Date.new(2026, 7, 1)
+    result = Loan::Simulator.new(
+      starting_balance: 120_000, accrual_start_date: Date.new(2026, 1, 1), payment_schedule: SCHEDULE,
+      accrual_rate_for: ->(date) { date < change_date ? 12 : 24 }, currency_precision: 2,
+      repayment_type: :linear
+    ).run
+
+    assert(result.payments.all? { |p| p[:principal_payment] == BigDecimal("10000") })
+    after = result.payments.find { |p| p[:payment_date] == Date.new(2026, 8, 1) }
+    assert_equal BigDecimal("1200"), after[:interest_payment], "60,000 owed at 24% for the month opened on the change"
+  end
+
+  test "held linear repayment keeps its seeded principal" do
+    schedule = (1..24).map { |n| Date.new(2026, 1, 1) >> n }
+    result = Loan::Simulator.new(
+      starting_balance: 120_000, accrual_start_date: Date.new(2026, 1, 1), payment_schedule: schedule,
+      accrual_rate_for: ->(_date) { 12 }, currency_precision: 2,
+      repayment_type: :linear, payment_strategy: :hold, payment_amount: 10_000
+    ).run
+
+    assert_equal 12, result.payment_count, "10,000 a month clears 120,000 in half the term"
+    assert(result.payments.all? { |p| p[:principal_payment] == BigDecimal("10000") })
+  end
+
+  test "a scheduled callable is told the period's interest" do
+    seen = []
+    run_simulation(
+      starting_balance: 12_000, rate: 12, payment_strategy: :scheduled,
+      payment_amount: ->(interest:, **) { seen << interest; 2_000 }
+    )
+
+    assert_equal BigDecimal("120"), seen.first
+  end
+
+  test "rejects an unknown repayment type" do
+    error = assert_raises(ArgumentError) { run_simulation(starting_balance: 1_000, rate: 5, repayment_type: :balloon) }
+    assert_match "unsupported repayment type", error.message
+  end
+
   private
     def run_simulation(starting_balance:, rate:, **overrides)
       Loan::Simulator.new(
