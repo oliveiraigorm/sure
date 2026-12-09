@@ -17,6 +17,10 @@ class PluggyAccount::Transactions::Processor
   # next bill's billId, so it is not part of the bill it pays.
   CARD_PAYMENT_CATEGORY = "05100000"
 
+  # How far apart the dates Pluggy gives a transaction under its old and its
+  # new id may be. See #adopt_reissued_ids.
+  REISSUE_DATE_WINDOW = 3
+
   attr_reader :pluggy_account
 
   def initialize(pluggy_account)
@@ -33,6 +37,8 @@ class PluggyAccount::Transactions::Processor
     end
 
     transactions = importable_rows
+
+    adopt_reissued_ids(transactions)
 
     imported_count = 0
     skipped_ids = []
@@ -193,6 +199,79 @@ class PluggyAccount::Transactions::Processor
       currency = fx ? account.currency : extract_currency(data, fallback: account.currency)
       fx = fx.merge(amount: round_money(fx[:amount], fx[:currency])) if fx
       { amount: round_money(amount, currency), currency:, date: installment_date(data, date), fx: }
+    end
+
+    def transaction_id(data)
+      (data[:id] || data[:transaction_id]).to_s.presence
+    end
+
+    # Some institutions (Sofisa, for one) give a transaction Pluggy has already
+    # delivered a new id on a later fetch, and stop returning the old one.
+    # Imported as is, it would become a second entry beside the first, and the
+    # account's history and transfers would count it twice. So an id the
+    # account does not know yet takes over the Pluggy entry it replaces: one
+    # with the same amount and currency, dated at most REISSUE_DATE_WINDOW days
+    # apart, whose own id this fetch no longer returns although its date is
+    # inside the fetched dates. The import then finds that entry under the new
+    # id, so it keeps what the user gave it (name, category, transfer,
+    # exclusion) and is updated from the new data as usual. Each old entry is
+    # taken at most once, nearest date first.
+    #
+    # Pending entries are left to the import adapter's pending→posted matching.
+    def adopt_reissued_ids(transactions)
+      return unless account.is_a?(Account)
+
+      fetched = Array(pluggy_account.raw_transactions_payload).filter_map do |t|
+        t.with_indifferent_access if t.is_a?(Hash)
+      end
+      fetched_ids = fetched.filter_map { |data| transaction_id(data) }
+      first_date = fetched.filter_map { |data| parse_date(data[:date] || data[:transaction_date] || data[:posted_at]) }.min
+      return if first_date.nil?
+
+      incoming = transactions.filter_map do |t|
+        next unless t.is_a?(Hash)
+
+        data = t.with_indifferent_access
+        id = transaction_id(data)
+        booking = booking(data)
+        { id: id, date: booking[:date], amount: booking[:amount], currency: booking[:currency] } if id && booking
+      end
+      known_ids = account.entries.where(source: "pluggy", external_id: incoming.map { |t| t[:id] }).pluck(:external_id)
+      incoming.reject! { |t| known_ids.include?(t[:id]) }
+      return if incoming.empty?
+
+      vanished = account.entries
+        .joins("INNER JOIN transactions ON transactions.id = entries.entryable_id AND entries.entryable_type = 'Transaction'")
+        .where(source: "pluggy")
+        .where(entries: { date: first_date.. })
+        .where.not(external_id: fetched_ids)
+        .where.not(Transaction.pending_sql("transactions"))
+        .to_a
+      return if vanished.empty?
+
+      incoming.sort_by { |t| t[:date] }.each do |t|
+        old = vanished
+          .select { |e| e.amount == t[:amount] && e.currency == t[:currency] && (e.date - t[:date]).abs <= REISSUE_DATE_WINDOW }
+          .min_by { |e| [ (e.date - t[:date]).abs, e.created_at ] }
+        next unless old
+
+        vanished.delete(old)
+        adopt_id(old, t[:id])
+      end
+    end
+
+    def adopt_id(entry, new_id)
+      old_id = entry.external_id
+      extra = (entry.transaction.extra || {}).deep_dup
+      (extra["pluggy"] ||= {})["id"] = new_id
+      # Outside the "pluggy" namespace, which each import replaces whole.
+      extra["pluggy_replaced_ids"] = (Array(extra["pluggy_replaced_ids"]) + [ old_id ]).uniq
+
+      Entry.transaction do
+        entry.transaction.update!(extra: extra)
+        entry.update!(external_id: new_id)
+      end
+      Rails.logger.info "PluggyAccount::Transactions::Processor - Pluggy gave transaction #{old_id} the new id #{new_id}; entry #{entry.id} follows it"
     end
 
     def parse_transaction_amount(data)
