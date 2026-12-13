@@ -1,0 +1,227 @@
+# Daily: merge branch pluggy-test (our own fixes) with the latest upstream Sure
+# (we-promise/sure main) and the Pluggy provider (diogochaves/sure branch
+# pluggy, the Pluggy PRs still open upstream), run the Pluggy tests, and
+# publish the result as ghcr.io/oliveiraigorm/sure-pluggy (amd64 + arm64),
+# tags `latest`, the date and `t-<tree id>`. The image's labels name the three
+# commits it was made from.
+#
+# The merge is not pushed: GitHub's workflow token may not push commits that
+# change workflow files, and upstream's merges do. pluggy-test only needs a
+# manual merge when one of our fixes conflicts.
+#
+# A merge conflict or a failing test stops the run before anything is
+# published: the image stays at the last good state, and GitHub emails the
+# failure. Then merge by hand on pluggy-test and run this again (Actions →
+# Run workflow).
+#
+# This file lives on its own branch, pluggy-ci, the fork's default branch, so
+# only this workflow runs on a schedule here.
+
+name: pluggy-test
+
+on:
+  schedule:
+    - cron: "40 4 * * *"
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build the image even if nothing changed
+        type: boolean
+        default: false
+
+concurrency:
+  group: pluggy-test
+  cancel-in-progress: false
+
+env:
+  BRANCH: pluggy-test
+  UPSTREAM: https://github.com/we-promise/sure.git
+  PLUGGY: https://github.com/diogochaves/sure.git
+  PLUGGY_BRANCH: pluggy
+  IMAGE: ghcr.io/oliveiraigorm/sure-pluggy
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tree: ${{ steps.merge.outputs.tree }}
+      changed: ${{ steps.merge.outputs.changed }}
+      revisions: ${{ steps.merge.outputs.revisions }}
+    env:
+      PLAID_CLIENT_ID: foo
+      PLAID_SECRET: bar
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432
+      REDIS_URL: redis://localhost:6379
+      RAILS_ENV: test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready" --health-interval=10s --health-timeout=5s --health-retries=5
+          --shm-size=1g
+      redis:
+        image: redis
+        ports: ["6379:6379"]
+        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+
+      - name: Merge upstream Sure and the Pluggy branch
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ours=$(git rev-parse HEAD)
+          git fetch --no-tags "$PLUGGY" "$PLUGGY_BRANCH"
+          pluggy=$(git rev-parse FETCH_HEAD)
+          git merge --no-edit -m "Merge $PLUGGY_BRANCH from diogochaves/sure" FETCH_HEAD
+          git fetch --no-tags "$UPSTREAM" main
+          upstream=$(git rev-parse FETCH_HEAD)
+          git merge --no-edit -m "Merge upstream main (we-promise/sure)" FETCH_HEAD
+          tree=$(git rev-parse --short=12 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "revisions=ours=$ours pluggy=$pluggy upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "ours $ours, pluggy $pluggy, upstream $upstream, tree $tree"
+          if docker manifest inspect "$IMAGE:t-$tree" >/dev/null 2>&1; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "Image for this tree already published."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Allow Postgres enough locks for the schema
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter ancestor=postgres:16 -q)
+          docker exec "$id" sh -c "echo 'max_locks_per_transaction = 512' >> /var/lib/postgresql/data/postgresql.conf"
+          docker restart "$id"
+          for i in $(seq 30); do docker exec "$id" pg_isready -U postgres && break; sleep 2; done
+
+      - name: Install system packages
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libvips postgresql-client libpq-dev
+
+      - uses: ruby/setup-ruby@v1
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        with:
+          bundler-cache: true
+
+      - name: Run the Pluggy tests
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        run: |
+          set -euo pipefail
+          bin/rails db:create db:schema:load
+          bin/rails test test/models/pluggy_account test/models/pluggy_item* test/models/account/provider_import_adapter_test.rb
+
+      - name: Pack the merged source for the image builds
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        run: |
+          echo "pluggy-$(date -u +%Y%m%d)-${{ steps.merge.outputs.tree }}" > .sure-version
+          git archive --format=tar --add-file=.sure-version -o "$RUNNER_TEMP/source.tar" HEAD
+
+      - uses: actions/upload-artifact@v4
+        if: steps.merge.outputs.changed == 'true' || inputs.build
+        with:
+          name: source
+          path: ${{ runner.temp }}/source.tar
+          retention-days: 3
+
+  build:
+    needs: merge
+    if: needs.merge.outputs.changed == 'true' || inputs.build
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: amd64
+            runs-on: ubuntu-24.04
+          - platform: arm64
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: ${{ runner.temp }}
+      - name: Unpack the merged source
+        run: mkdir src && tar -xf "$RUNNER_TEMP/source.tar" -C src
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push linux/${{ matrix.platform }} by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          build-args: BUILD_COMMIT_SHA=${{ needs.merge.outputs.tree }}
+          platforms: linux/${{ matrix.platform }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.platform }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.platform }},mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.merge.outputs.tree }}
+            org.opencontainers.image.description=${{ needs.merge.outputs.revisions }}
+            org.opencontainers.image.title=Sure with Pluggy (test)
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+      - name: Save the digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "${DIGEST#sha256:}" > "$RUNNER_TEMP/digests/${{ matrix.platform }}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.platform }}
+          path: ${{ runner.temp }}/digests/*
+
+  publish:
+    needs: [merge, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the multi-arch image
+        env:
+          TREE: ${{ needs.merge.outputs.tree }}
+          REVISIONS: ${{ needs.merge.outputs.revisions }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/digests"
+          docker buildx imagetools create \
+            --tag "$IMAGE:latest" --tag "$IMAGE:$(date -u +%Y%m%d)" --tag "$IMAGE:t-$TREE" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "index:org.opencontainers.image.description=$REVISIONS" \
+            "$IMAGE@sha256:$(cat "$d/amd64")" "$IMAGE@sha256:$(cat "$d/arm64")"
+          docker buildx imagetools inspect "$IMAGE:latest"
