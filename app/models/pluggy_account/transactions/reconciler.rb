@@ -35,6 +35,10 @@ class PluggyAccount::Transactions::Reconciler
     window_from = snapshot.filter_map { |row| parse_date(row["date"]) }.min
     return 0 if window_from.nil?
 
+    # Nothing before the connection's history start is Pluggy's to remove.
+    history_start = @pluggy_account.pluggy_item&.history_start_date
+    window_from = [ window_from, history_start - 1 ].max if history_start
+
     pluggy_entries = account.entries.where(source: "pluggy", entryable_type: "Transaction")
     reported_ids = snapshot.map { |row| row["id"].to_s }
     gone = pluggy_entries.where("entries.date > ?", window_from).where.not(external_id: reported_ids).order(:date, :id).to_a

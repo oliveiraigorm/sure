@@ -179,7 +179,14 @@ class PluggyItem::Importer
     # import failed. An account whose history was never imported, linked or
     # not, is read in full, since its snapshot is all the processor will
     # import when it is linked.
+    #
+    # Never before the connection's sync_start_date: the history before it
+    # was kept by hand, or by another provider, and is left as it is.
     def transactions_date_from(pluggy_account)
+      [ transactions_window_from(pluggy_account), @pluggy_item.history_start_date ].compact.max
+    end
+
+    def transactions_window_from(pluggy_account)
       return @sync_start_date.to_date if @sync_start_date.present?
 
       synced_at = pluggy_account.transactions_synced_at

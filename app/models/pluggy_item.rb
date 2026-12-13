@@ -71,6 +71,14 @@ class PluggyItem < ProviderItem
   end
 
   # Called by ProviderItem::Syncer.
+  # The first day of bank and card transactions Sure imports from this
+  # connection (sync_start_date), or nil for all Pluggy has. Set it when the
+  # accounts already hold a history kept by hand: Pluggy's rows before it
+  # would count the same money twice. Investment movements are not limited.
+  def history_start_date
+    sync_start_date&.to_date
+  end
+
   def import_latest_pluggy_data(sync_start_date: nil)
     unless credentials_configured?
       Rails.logger.error "PluggyItem #{id} - Cannot import: provider credentials not configured"

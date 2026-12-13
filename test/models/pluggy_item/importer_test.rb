@@ -122,6 +122,31 @@ class PluggyItem::ImporterTest < ActiveSupport::TestCase
     PluggyItem::Importer.new(@pluggy_item, pluggy_provider: @provider).import
   end
 
+  test "transactions are never read from before the connection's sync_start_date" do
+    travel_to Time.zone.parse("2026-12-07 12:00")
+    @pluggy_item.update!(sync_start_date: Time.zone.parse("2026-11-01"))
+    @pluggy_item.stubs(:last_synced_at).returns(Time.zone.parse("2026-12-07 11:00"))
+    # Imported a week ago: its own window (2026-10-07) starts before the
+    # connection's history start, which wins.
+    imported = @pluggy_item.pluggy_accounts.create!(account_id: "acc-old", name: "Conta", account_type: "bank", currency: "BRL",
+                                                    transactions_synced_at: Time.zone.parse("2026-12-06 10:00"))
+    account = @pluggy_item.family.accounts.create!(name: "Conta", balance: 0, currency: "BRL", accountable: Depository.new)
+    AccountProvider.create!(account: account, provider: imported)
+    account.entries.create!(name: "Café", date: Date.new(2026, 12, 1), amount: 5, currency: "BRL", source: "pluggy", external_id: "tx-old", entryable: Transaction.new)
+
+    @provider.expects(:get_item).returns("connector" => { "name" => "Nubank" })
+    @provider.expects(:get_investments).returns([])
+    @provider.expects(:get_accounts).returns([
+      { "id" => "acc-old", "name" => "Conta", "type" => "BANK", "currencyCode" => "BRL", "balance" => 1.0 },
+      { "id" => "acc-new", "name" => "Poupança", "type" => "BANK", "currencyCode" => "BRL", "balance" => 1.0 }
+    ])
+    # A new account, otherwise read in full, starts there too.
+    @provider.expects(:get_account_transactions).with(account_id: "acc-old", date_from: Date.new(2026, 11, 1)).returns([])
+    @provider.expects(:get_account_transactions).with(account_id: "acc-new", date_from: Date.new(2026, 11, 1)).returns([])
+
+    PluggyItem::Importer.new(@pluggy_item, pluggy_provider: @provider).import
+  end
+
   test "investment movements are read in full until the account holds Pluggy trades, then from shortly before they were last all read" do
     travel_to Time.zone.parse("2026-12-07 12:00")
     @pluggy_item.stubs(:last_synced_at).returns(Time.zone.parse("2026-12-07 11:00"))

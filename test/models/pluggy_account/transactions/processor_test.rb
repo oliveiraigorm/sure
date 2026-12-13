@@ -580,6 +580,24 @@ class PluggyAccount::Transactions::ProcessorTest < ActiveSupport::TestCase
     assert_equal "investment_contribution", sent_entry.reload.transaction.kind
   end
 
+  # Linking Pluggy to accounts kept by hand: the first read returns the whole
+  # history, which the hand-kept entries already hold.
+  test "a row dated before the connection's sync_start_date is not imported" do
+    account = accounts(:depository)
+    pluggy_accounts(:one).pluggy_item.update!(sync_start_date: Time.zone.parse("2026-10-09"))
+
+    imported = process_payload(account, [
+      { "id" => "old", "amount" => -130, "status" => "POSTED", "date" => "2026-10-08T23:00:00.000Z",
+        "currencyCode" => "USD", "description" => "PIX RECEBIDO" },
+      { "id" => "new", "amount" => -20, "status" => "POSTED", "date" => "2026-10-09T09:00:00.000Z",
+        "currencyCode" => "USD", "description" => "PIX RECEBIDO" }
+    ])
+
+    assert_equal 1, imported
+    assert_nil account.entries.find_by(source: "pluggy", external_id: "old")
+    assert account.entries.find_by(source: "pluggy", external_id: "new")
+  end
+
   # Sofisa, through Pluggy, gave two Pix it had already delivered new ids the
   # next day and stopped returning the old ones; the import added both again.
   test "a transaction Pluggy gives a new id takes over the entry its old id made" do

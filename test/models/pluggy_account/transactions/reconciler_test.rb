@@ -24,6 +24,17 @@ class PluggyAccount::Transactions::ReconcilerTest < ActiveSupport::TestCase
     assert Entry.exists?(reported.id)
   end
 
+  test "a Pluggy transaction dated before the connection's sync_start_date is left alone" do
+    @pluggy_account.pluggy_item.update!(sync_start_date: Time.zone.parse("2026-12-01"))
+    before_start = pluggy_entry("before-start", Date.new(2026, 11, 20))
+    stale = pluggy_entry("old-id", Date.new(2026, 12, 6))
+
+    assert_equal 1, reconcile
+
+    assert Entry.exists?(before_start.id)
+    assert_not Entry.exists?(stale.id)
+  end
+
   test "one sync removes no more than the cap and leaves the rest for the next" do
     stale = (1..7).map { |day| pluggy_entry("old-#{day}", Date.new(2026, 12, day)) }
 

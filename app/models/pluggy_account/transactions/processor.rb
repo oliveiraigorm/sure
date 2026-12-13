@@ -178,8 +178,17 @@ class PluggyAccount::Transactions::Processor
     # all, and never a card authorization left pending (#stale_authorization?).
     def importable_rows
       rows = pluggy_account.raw_transactions_payload || []
+      rows = rows.reject { |row| row.is_a?(Hash) && before_history_start?(row.with_indifferent_access) }
       rows = rows.reject { |row| row.is_a?(Hash) && pending?(row.with_indifferent_access) } unless pending_enabled?
       rows.reject { |row| row.is_a?(Hash) && stale_authorization?(row.with_indifferent_access) }
+    end
+
+    # A row dated before the connection's history start
+    # (PluggyItem#history_start_date) is never imported.
+    def before_history_start?(data)
+      start = pluggy_account.pluggy_item&.history_start_date
+      date = parse_date(data[:date] || data[:transaction_date] || data[:posted_at])
+      start.present? && date.present? && date < start
     end
 
     # The amount, currency and date a row is booked with; nil for a row
