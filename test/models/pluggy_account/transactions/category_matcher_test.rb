@@ -35,7 +35,6 @@ class PluggyAccount::Transactions::CategoryMatcherTest < ActiveSupport::TestCase
       "07030001" => "Sports & Fitness",
       "07030003" => "Personal Care",
       "07040003" => "Entertainment",
-      "07000000" => "Services",
       "08020000" => "Shopping",
       "09020000" => "Subscriptions",
       "09010000" => "Entertainment",
@@ -60,8 +59,8 @@ class PluggyAccount::Transactions::CategoryMatcherTest < ActiveSupport::TestCase
     end
   end
 
-  test "leaves money movement, legal obligations, gambling, cashback and 'other' uncategorised" do
-    unmapped = PLUGGY_CATEGORY_IDS.select { |id| id.start_with?("03", "04", "05", "06", "14", "99") } + %w[02000000 08090000]
+  test "leaves money movement, legal obligations, gambling, cashback, bare services and 'other' uncategorised" do
+    unmapped = PLUGGY_CATEGORY_IDS.select { |id| id.start_with?("03", "04", "05", "06", "14", "99") } + %w[02000000 07000000 08090000]
     unmapped.each { |code| assert_nil @matcher.match(code), "#{code} should stay uncategorised" }
   end
 

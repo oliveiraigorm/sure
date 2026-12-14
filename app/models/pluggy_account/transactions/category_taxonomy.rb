@@ -22,12 +22,16 @@
 # * 02 Loans and financing as a group: it covers both what a loan costs and
 #   the loan itself, so only its categories are mapped.
 # * 0809 Cashback: money back, filed under Shopping by Pluggy.
+# * 07000000, the bare Services group: what a bank sends when it has no idea.
+#   XP sends it for most Pix, whether the city's property tax or a
+#   marketplace checkout, so mapping it put them all under Services.
+#   Services' own categories (0701 and on) still map.
 #
 # Groups Sure has no default for (education, pets, housing) are listed with
 # aliases only: they match a category the family made, never a default.
 module PluggyAccount::Transactions::CategoryTaxonomy
   # Codes whose prefix would map them but that must stay uncategorised.
-  UNMAPPED = %w[08090000].freeze
+  UNMAPPED = %w[07000000 08090000].freeze
 
   # `key` is the Sure default-category translation key
   # (Category::DEFAULT_CATEGORY_TRANSLATION_KEYS), compared with the default's
