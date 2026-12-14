@@ -128,7 +128,8 @@ jobs:
       - name: Pack the merged source for the image builds
         if: steps.merge.outputs.changed == 'true' || inputs.build
         run: |
-          echo "pluggy-$(date -u +%Y%m%d)-${{ steps.merge.outputs.tree }}" > .sure-version
+          # Gem::Version needs a leading number: same shape as upstream's 0.0.0-dev.<sha>.
+          echo "0.0.0-pluggy.$(date -u +%Y%m%d).${{ steps.merge.outputs.tree }}" > .sure-version
           git archive --format=tar --add-file=.sure-version -o "$RUNNER_TEMP/source.tar" HEAD
 
       - uses: actions/upload-artifact@v4
