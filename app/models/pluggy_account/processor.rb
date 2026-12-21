@@ -63,10 +63,10 @@ class PluggyAccount::Processor
     # That card balance is the limit in use, so it already counts the
     # installments of the coming bills, which Pluggy sends as rows dated in
     # those months and Sure books as scheduled entries. The anchor is the
-    # balance at the end of today, so they come off it, counted from the
-    # snapshot rather than the ledger, which may hold future entries Pluggy
-    # does not count. Without a snapshot they are unknown, and the last anchor
-    # stands.
+    # balance at the end of today, so they come off it: the snapshot's rows,
+    # plus the installments already booked ahead that the read says nothing
+    # about (Transactions::Processor#scheduled_total). Without a snapshot
+    # they are unknown, and the last anchor stands.
     def upsert_balance(date, transactions_ok:)
       balance = pluggy_account.current_balance || 0
       balance = -balance if account.accountable_type == "Loan"
@@ -77,6 +77,10 @@ class PluggyAccount::Processor
         balance -= PluggyAccount::Transactions::Processor.new(pluggy_account).scheduled_total(today: date)
       end
 
+      # A row that claimed an entry typed by hand left the blank entry it
+      # had started in the account's loaded list, and saving the account
+      # would validate it (Account::ProviderImportAdapter#import_transaction).
+      account.entries.reset
       account.assign_attributes(
         balance: balance,
         cash_balance: balance,
