@@ -4,11 +4,15 @@
 # some under a new id (a card bill payment, a refund), and a card
 # authorization that never posts goes away. Left in place, the old row
 # doubles the new one or keeps money that never moved. After a snapshot
-# imported in full, a Pluggy entry dated inside the window it covers whose id
-# it no longer lists is removed, unless the user worked on it: then it is
-# kept and logged for them to decide. A category or merchant an automatic
-# categorizer set and locked is not the user's work. Every removal is logged
-# with its Pluggy id.
+# imported in full, a Pluggy entry whose id it no longer lists is removed
+# when Pluggy dates it inside the window the snapshot covers, unless the user
+# worked on it or a statement reconciled it: then it is kept and logged for
+# them to decide. A category or merchant an automatic categorizer set and
+# locked is not the user's work. Every removal is logged with its Pluggy id.
+#
+# The window is in Pluggy's dates, and an installment can be booked months
+# after the day Pluggy dates it on, so the day recorded when the entry was
+# booked is the one compared. An entry without it proves nothing and is kept.
 #
 # One sync removes at most REMOVAL_CAP_MINIMUM entries, or REMOVAL_CAP_SHARE
 # of the account's Pluggy transactions when that is more, the limit Wise's
@@ -32,7 +36,7 @@ class PluggyAccount::Transactions::Reconciler
 
     # The earliest row only bounds what the read covered from above: an entry
     # on that day may still sit before the window's start, so it is left alone.
-    window_from = snapshot.filter_map { |row| parse_date(row["date"]) }.min
+    window_from = PluggyAccount::Transactions::Processor.snapshot_from(@pluggy_account)
     return 0 if window_from.nil?
 
     # Nothing before the connection's history start is Pluggy's to remove.
@@ -41,7 +45,13 @@ class PluggyAccount::Transactions::Reconciler
 
     pluggy_entries = account.entries.where(source: "pluggy", entryable_type: "Transaction")
     reported_ids = snapshot.map { |row| row["id"].to_s }
-    gone = pluggy_entries.where("entries.date > ?", window_from).where.not(external_id: reported_ids).order(:date, :id).to_a
+    # An entry is never booked before the day Pluggy dates it on, so the
+    # entry's date narrows the candidates.
+    gone = pluggy_entries.where("entries.date > ?", window_from).where.not(external_id: reported_ids)
+      .includes(:entryable).order(:date, :id).select do |entry|
+        provider_date = PluggyAccount::Transactions::Processor.provider_date(entry)
+        provider_date.present? && provider_date > window_from
+      end
     return 0 if gone.empty?
 
     cap = [ REMOVAL_CAP_MINIMUM, (pluggy_entries.count * REMOVAL_CAP_SHARE).floor ].max
@@ -72,11 +82,15 @@ class PluggyAccount::Transactions::Reconciler
 
     # The transaction and its entry are locked, and read again, before the
     # check, so an edit saved since the candidates were listed is seen, and
-    # one saved meanwhile waits for the delete. The transaction is locked
-    # first, the order Entry#with_split_lock and Entry.lock_for_bulk_update!
-    # take, so neither can deadlock with this.
+    # one saved meanwhile waits for the delete. A transfer on the transaction
+    # is locked before it, the order Transfer#confirm! and Transfer#destroy!
+    # take, so a match confirmed at the same moment waits and is then seen
+    # instead of deadlocking with the delete. The transaction is locked before
+    # its entry, the order Entry#with_split_lock and
+    # Entry.lock_for_bulk_update! take.
     def remove_unless_worked_on(entry)
       removed = Entry.transaction do
+        lock_transfers(entry.entryable_id)
         entry.entryable.lock!
         entry.lock!
         next false if worked_on?(entry)
@@ -87,9 +101,14 @@ class PluggyAccount::Transactions::Reconciler
       if removed
         log(entry, "info", "Pluggy no longer reports transaction #{entry.external_id} on account #{@pluggy_account.id}; removed")
       else
-        log(entry, "warn", "Pluggy no longer reports transaction #{entry.external_id} on account #{@pluggy_account.id}; kept because it was edited")
+        log(entry, "warn", "Pluggy no longer reports transaction #{entry.external_id} on account #{@pluggy_account.id}; kept because it was edited or reconciled")
       end
       removed
+    end
+
+    def lock_transfers(transaction_id)
+      Transfer.where(inflow_transaction_id: transaction_id).or(Transfer.where(outflow_transaction_id: transaction_id))
+        .order(:id).lock.pluck(:id)
     end
 
     # A suggested transfer match is Sure's, not the user's: only a confirmed
@@ -98,7 +117,7 @@ class PluggyAccount::Transactions::Reconciler
       transaction = entry.entryable
       transfer = transaction.transfer_as_inflow || transaction.transfer_as_outflow
 
-      entry.protected_from_sync? || entry.notes.present? || entry.locked_attributes.present? ||
+      entry.protected_from_sync? || entry.statement_reconciled? || entry.notes.present? || entry.locked_attributes.present? ||
         entry.parent_entry_id.present? || entry.child_entries.exists? ||
         transaction.taggings.exists? || transaction.attachments.attached? ||
         transfer&.status == "confirmed" || user_locks?(transaction)

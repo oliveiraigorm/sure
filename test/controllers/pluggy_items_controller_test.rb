@@ -25,8 +25,9 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
       post pluggy_items_url, params: { pluggy_item: new_item_params }
     end
 
-    assert_redirected_to accounts_path
     item = @family.pluggy_items.find_by!(pluggy_item_id: "item-itau")
+    # The accounts page opens on the new connection, where its setup shows up.
+    assert_redirected_to accounts_path(anchor: ActionView::RecordIdentifier.dom_id(item))
     assert_equal users(:family_admin), item.owner
     assert_equal "client", item.client_id
   end
@@ -172,6 +173,17 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "item-nubank", @own_item.reload.pluggy_item_id
   end
 
+  test "credentials of another application stay on the connection they were typed for" do
+    sibling = PluggyItem.create!(family: @family, owner: users(:family_admin), name: "Itaú",
+                                 client_id: "own_client", client_secret: "own_secret", pluggy_item_id: "item-itau")
+    stub_upstream_item(clientUserId: "pluggy_#{@family.id}")
+
+    patch pluggy_item_url(@own_item), params: { pluggy_item: { client_id: "new_client", client_secret: "new_secret" } }, as: :turbo_stream
+
+    assert_equal "new_client", @own_item.reload.client_id
+    assert_equal %w[own_client own_secret], sibling.reload.values_at(:client_id, :client_secret)
+  end
+
   test "a new secret goes to the owner's other connections on the same application, and nowhere else" do
     sibling = PluggyItem.create!(family: @family, owner: users(:family_admin), name: "Itaú",
                                  client_id: "own_client", client_secret: "own_secret", pluggy_item_id: "item-itau")
@@ -202,6 +214,33 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to accounts_path
     assert_equal I18n.t("pluggy_items.destroy.pluggy_unreachable"), flash[:alert]
     assert_not @own_item.reload.scheduled_for_deletion
+  end
+
+  test "destroy keeps a connection given another Item ID while Pluggy was deleting its item" do
+    @own_item.update!(raw_institution_payload: { "id" => 201 })
+    pluggy_account = @own_item.pluggy_accounts.create!(account_id: "acc-1", name: "Conta", currency: "BRL", account_type: "BANK")
+    pluggy_account.ensure_account_provider!(accounts(:depository))
+    Provider::Pluggy.expects(:delete_item).with { PluggyItem.where(id: @own_item.id).update_all(pluggy_item_id: "item-outro") }.returns(true)
+
+    assert_no_difference "AccountProvider.count" do
+      delete pluggy_item_url(@own_item)
+    end
+
+    assert_equal I18n.t("pluggy_items.destroy.item_changed"), flash[:alert]
+    assert_not @own_item.reload.scheduled_for_deletion
+  end
+
+  test "a new secret reaches a connection added with the old one while Pluggy was answering" do
+    added = nil
+    Provider::Pluggy.stubs(:get_item).with do
+      added ||= PluggyItem.create!(family: @family, owner: users(:family_admin), name: "Itaú",
+                                   client_id: "own_client", client_secret: "own_secret", pluggy_item_id: "item-itau")
+    end.returns({ id: "item-nubank", connector: { id: 201 }, clientUserId: "pluggy_#{@family.id}" }.with_indifferent_access)
+
+    patch pluggy_item_url(@own_item), params: { pluggy_item: { client_secret: "rotated_secret" } }, as: :turbo_stream
+
+    assert_equal "rotated_secret", @own_item.reload.client_secret
+    assert_equal "rotated_secret", added.reload.client_secret
   end
 
   test "destroy deletes the item at Pluggy, then unlinks and removes the connection" do
@@ -264,6 +303,31 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
     Provider::Pluggy.expects(:connect_token).never
 
     post connect_token_pluggy_items_url, params: { pluggy_item: { reconnect: other.id } }, as: :json
+
+    assert_response :unprocessable_entity
+  end
+
+  test "an Item ID another request connected meanwhile is refused by the database" do
+    PluggyItem.any_instance.stubs(:upstream_item_problem).returns(nil)
+
+    assert_no_difference -> { PluggyItem.count } do
+      post pluggy_items_url, params: { pluggy_item: { name: "Outra", client_id: "c", client_secret: "s", pluggy_item_id: @own_item.pluggy_item_id } }, as: :turbo_stream
+    end
+    assert_includes response.body, I18n.t("pluggy_items.errors.item_already_connected")
+
+    other = PluggyItem.create!(family: @family, owner: users(:family_admin), name: "Itaú",
+                               client_id: "own_client", client_secret: "own_secret", pluggy_item_id: "item-itau")
+    patch pluggy_item_url(other), params: { pluggy_item: { pluggy_item_id: @own_item.pluggy_item_id } }, as: :turbo_stream
+    assert_includes response.body, I18n.t("pluggy_items.errors.item_already_connected")
+    assert_equal "item-itau", other.reload.pluggy_item_id
+  end
+
+  test "a connect token Pluggy refuses is captured for support" do
+    Provider::Pluggy.stubs(:connect_token).raises(Provider::Pluggy::Error.new("Too many requests", :rate_limited))
+
+    assert_difference -> { DebugLogEntry.where(provider_key: "pluggy", family: @family, level: "warn").count }, +1 do
+      post connect_token_pluggy_items_url, params: { pluggy_item: { client_id: "c", client_secret: "s" } }, as: :json
+    end
 
     assert_response :unprocessable_entity
   end
@@ -333,6 +397,8 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_select "turbo-frame#modal a[href=?][data-turbo=false]", settings_providers_path(pluggy: 1)
     assert_includes response.body, I18n.t("pluggy_items.connect_in_settings.heading")
+    assert_select "turbo-frame#modal", 1
+    assert_select "turbo-frame#modal div.bg-warning\\/10"
   end
 
   test "select accounts outside the modal redirects to the Pluggy panel" do
@@ -402,6 +468,8 @@ class PluggyItemsControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to accounts_path
     assert_equal 1, @own_item.pluggy_accounts.where(account_id: "acc-nu").count
     assert_equal 0, newer.pluggy_accounts.count
+    # Read here before any sync, it is still named as a sync would name it.
+    assert_equal "Nubank · Account", @own_item.pluggy_accounts.find_by!(account_id: "acc-nu").name
   end
 
   private

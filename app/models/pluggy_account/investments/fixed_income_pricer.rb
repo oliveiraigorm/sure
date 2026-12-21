@@ -10,12 +10,11 @@
 # price or a Pluggy holding's), this writes a price for every day in between,
 # growing at the constant daily rate that joins them. Those prices are
 # estimates, stored as carried forward so nothing reads them as quotes, and
-# a day with a real quote keeps it: a security keyed by a bond's code may be
-# shared, and its quotes count as known prices too.
+# a day with a real quote keeps it and counts as a known price. The security
+# is the position's own (DataHelpers#security_key), so one family's
+# estimates never value another's holding.
 class PluggyAccount::Investments::FixedIncomePricer
   include PluggyAccount::Investments::DataHelpers
-
-  FIXED_INCOME_TYPES = %w[FIXED_INCOME].freeze
 
   def initialize(pluggy_account)
     @pluggy_account = pluggy_account
@@ -35,24 +34,30 @@ class PluggyAccount::Investments::FixedIncomePricer
 
     def fixed_income_investments
       Array(@pluggy_account.raw_holdings_payload).select do |investment|
-        investment.is_a?(Hash) && investment["type"].to_s.upcase.in?(FIXED_INCOME_TYPES) && investment["id"].present?
+        investment.is_a?(Hash) && fixed_income?(investment) && investment["id"].present?
       end
     end
 
     def price_investment(investment)
-      security = resolve_security(investment["code"] || investment["isin"] || investment["id"], investment)
+      security = resolve_security(security_key(investment), investment)
       return 0 unless security
 
       quotes = Security::Price.where(security: security, currency: account.currency, carried_forward: false).pluck(:date, :price).to_h
       known = known_prices(security, quotes, investment)
-      # A day that now has a known price (a trade or a position read since)
-      # drops the estimate an earlier sync wrote for it: stored prices rank
-      # above trade prices, so the estimate would otherwise win.
-      Security::Price.where(security: security, currency: account.currency, carried_forward: true, date: known.map(&:first)).delete_all
       rows = known.each_cons(2).flat_map { |from, to| interpolate(security, from, to) }
       rows.reject! { |row| quotes.key?(row[:date]) }
-      Security::Price.upsert_all(rows, unique_by: %i[security_id date currency]) if rows.any?
-      rows.size
+
+      # The security is this position's alone, so every estimate on it is
+      # this class's. One that is no longer between two known prices goes: a
+      # day that now has a known price (stored prices rank above trade
+      # prices, so the estimate would otherwise win), or one before the
+      # first known price when that moved. Only what changed is written.
+      estimates = Security::Price.where(security: security, currency: account.currency, carried_forward: true)
+      stored = estimates.pluck(:date, :price).to_h
+      estimates.where.not(date: rows.map { |row| row[:date] }).delete_all
+      changed = rows.reject { |row| stored[row[:date]] == row[:price] }
+      Security::Price.upsert_all(changed, unique_by: %i[security_id date currency]) if changed.any?
+      changed.size
     end
 
     # The unit prices known for the security, by date: its real quotes, its

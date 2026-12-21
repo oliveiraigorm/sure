@@ -92,7 +92,12 @@ class PluggyItem < ProviderItem
   def process_accounts
     return [] if pluggy_accounts.empty?
 
-    pluggy_accounts.joins(:account).merge(Account.visible).includes(account_provider: :account).map do |pluggy_account|
+    # Investments go last: their cash is settled against the bank accounts'
+    # transactions (PluggyAccount::Investments::CashRouter), which have to be
+    # in first.
+    linked = pluggy_accounts.joins(:account).merge(Account.visible).includes(account_provider: :account)
+      .sort_by { |pluggy_account| pluggy_account.account_type.to_s.casecmp?("investment") ? 1 : 0 }
+    linked.map do |pluggy_account|
       result = PluggyAccount::Processor.new(pluggy_account).process
       # Processor#process returns `{ error: }` for an account-level failure
       # instead of raising; count it as a failure so the sync reports it.
@@ -120,6 +125,16 @@ class PluggyItem < ProviderItem
       { account_id: account.id, success: true }
     rescue => e
       Rails.logger.error "PluggyItem #{id} - Failed to schedule sync for account #{account.id}: #{e.message}"
+      DebugLogEntry.capture(
+        category: "provider_sync_error",
+        level: "error",
+        message: "Pluggy account sync could not be scheduled",
+        source: self.class.name,
+        provider_key: "pluggy",
+        family: family,
+        account: account,
+        metadata: { pluggy_item_id: id, error_class: e.class.name, error: e.message }
+      )
       { account_id: account.id, success: false, error: e.message }
     end
   end
@@ -193,14 +208,14 @@ class PluggyItem < ProviderItem
     end
   end
 
-  # A connection still under a default name takes its bank's, followed by its
-  # owner's first name so a household tells its members' banks apart:
-  # "Itaú · Diogo". A name the user typed is kept.
+  # A connection still under a default name takes its bank's. Whose bank it
+  # is cannot be told from who added it (an admin adds a household member's),
+  # so the person's name is left to the form. A name the user typed is kept.
   def name_after_institution!
     return if institution_name.blank?
     return unless name.in?(self.class.default_names)
 
-    update!(name: [ institution_name, owner&.first_name.presence ].compact.join(" · "))
+    update!(name: institution_name)
   end
 
   def self.default_names

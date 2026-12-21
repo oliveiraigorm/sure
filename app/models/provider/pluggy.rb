@@ -46,11 +46,21 @@ class Provider::Pluggy
   class AuthenticationError < Error; end
 
   # Guards the /auth call so concurrent first-time callers don't each re-auth.
+  LOOPBACK_HOSTS = %w[localhost 127.0.0.1 ::1 [::1]].freeze
+
   @api_key_mutex = Mutex.new
 
   class << self
+    # Every request carries the client secret or the API key, so a base URL
+    # that is not HTTPS is refused unless it is on this machine.
     def base_url
-      Rails.configuration.x.pluggy&.base_url || DEFAULT_BASE_URL
+      url = Rails.configuration.x.pluggy&.base_url || DEFAULT_BASE_URL
+      uri = URI.parse(url)
+      return url if uri.scheme == "https" || uri.host.in?(LOOPBACK_HOSTS)
+
+      raise ConfigurationError.new("PLUGGY_API_BASE_URL must use HTTPS", :configuration)
+    rescue URI::InvalidURIError
+      raise ConfigurationError.new("PLUGGY_API_BASE_URL is not a URL", :configuration)
     end
 
     # Pluggy authenticates with an `X-API-KEY` header (not Bearer).
@@ -143,7 +153,7 @@ class Provider::Pluggy
     # is a short sentence in their language; Pluggy's response body, which
     # explains it, goes to the log.
     def handle_response(resp)
-      return parsed(resp) if resp.code.in?([ 200, 201 ])
+      return decoded(resp) if resp.code.in?([ 200, 201, 204 ])
 
       error_type = ERROR_TYPES.fetch(resp.code, :fetch_failed)
       Rails.logger.warn("Pluggy request failed (#{resp.code}): #{resp.body.to_s.truncate(500)}")
@@ -155,11 +165,22 @@ class Provider::Pluggy
       end
     end
 
-    def parsed(resp)
+    # A success with a body that cannot be read is a failed request: taken
+    # as empty, a page of transactions cut short would end the list as if it
+    # were complete. A delete answers 204 with no body.
+    def decoded(resp)
       body = resp.parsed_response
       return {} if body.blank?
       body.is_a?(Hash) ? body.with_indifferent_access : JSON.parse(body.to_s).with_indifferent_access
     rescue JSON::ParserError, TypeError
+      Rails.logger.warn("Pluggy answered #{resp.code} with a body that is not JSON")
+      raise Error.new(I18n.t("pluggy_items.api_errors.fetch_failed", status: resp.code), :fetch_failed)
+    end
+
+    # An error's body only explains it, so one that cannot be read is empty.
+    def parsed(resp)
+      decoded(resp)
+    rescue Error
       {}
     end
 
@@ -274,9 +295,14 @@ class Provider::Pluggy
       raise Error.new("Pluggy #{description} has more than #{MAX_TRANSACTION_PAGES} pages", :incomplete_pagination)
     end
 
-    # Investments and their transactions: a page loop through `paged`.
+    # Investments: a page loop through `paged`.
     def get_investments(item_id:, client_id:, client_secret:)
       paged("/investments", query_extra: { itemId: item_id }, client_id:, client_secret:)
+    end
+
+    # The connection's loans and financings (item-scoped, as investments).
+    def get_loans(item_id:, client_id:, client_secret:)
+      paged("/loans", query_extra: { itemId: item_id }, client_id:, client_secret:)
     end
 
     # A credit card's bills (statements), each with its due and closing dates,
@@ -284,11 +310,6 @@ class Provider::Pluggy
     # most direct ones list none.
     def get_bills(account_id:, client_id:, client_secret:)
       paged("/bills", query_extra: { accountId: account_id }, client_id:, client_secret:)
-    end
-
-    # The connection's loans and financings (item-scoped, as investments).
-    def get_loans(item_id:, client_id:, client_secret:)
-      paged("/loans", query_extra: { itemId: item_id }, client_id:, client_secret:)
     end
 
     def paged(path, query_extra:, client_id:, client_secret:)

@@ -233,6 +233,7 @@ class PluggyAccount::Transactions::ProcessorTest < ActiveSupport::TestCase
   end
 
   test "pending transactions follow the instance's setting, which PLUGGY_INCLUDE_PENDING overrides" do
+    configured = Rails.configuration.x.pluggy.include_pending
     imported = ->(setting:, env: nil) do
       recorded = []
       fake_adapter = Object.new
@@ -251,7 +252,7 @@ class PluggyAccount::Transactions::ProcessorTest < ActiveSupport::TestCase
       end
       recorded
     ensure
-      Rails.configuration.x.pluggy.include_pending = true
+      Rails.configuration.x.pluggy.include_pending = configured
     end
 
     assert_equal %w[posted pending], imported.call(setting: true)
@@ -494,7 +495,7 @@ class PluggyAccount::Transactions::ProcessorTest < ActiveSupport::TestCase
   test "scheduled_total adds up the rows booked after today, as their entries are signed" do
     card = pluggy_accounts(:one)
     card.account_type = "CREDIT"
-    card.stubs(:current_account).returns(OpenStruct.new(currency: "BRL", id: 1))
+    card.stubs(:current_account).returns(OpenStruct.new(currency: "BRL", id: 1, entries: Entry.none))
     bill = { "creditCardMetadata" => { "billPostDate" => "2026-07-10", "billId" => "b-jul" } }
     card.stubs(:raw_transactions_payload).returns([
       { "id" => "today", "amount" => 500, "date" => "2026-06-15", "status" => "POSTED" },
@@ -658,6 +659,38 @@ class PluggyAccount::Transactions::ProcessorTest < ActiveSupport::TestCase
     assert_equal "gone-b", too_far.reload.external_id
     assert_equal "gone-c", before_window.reload.external_id
     assert_equal "gone-d", pending.reload.external_id
+  end
+
+  test "the name joins the merchant to the bank's description when both come and differ" do
+    p = PluggyAccount::Transactions::Processor.new(pluggy_accounts(:one))
+    name = ->(row) { p.send(:transaction_name, row.with_indifferent_access) }
+
+    assert_equal "Netflix - PAGO NETFLIX SERV", name.call("description" => "PAGO NETFLIX SERV", "merchant" => { "name" => "Netflix" })
+    assert_equal "NETFLIX", name.call("description" => "NETFLIX", "merchant" => { "name" => "Netflix" })
+    assert_equal "PIX ENVIADO", name.call("description" => "PIX ENVIADO")
+    assert_equal "PIX ENVIADO ", name.call("description" => "PIX ENVIADO "), "the description is kept as Pluggy sends it"
+    assert_equal "Netflix", name.call("description" => "", "merchant" => { "name" => "Netflix" })
+    assert_equal I18n.t("pluggy_items.transaction_default_name"), name.call({})
+  end
+
+  test "a posted row does not take over another purchase's pending row of the same amount" do
+    pluggy_account = pluggy_accounts(:one)
+    account = accounts(:depository)
+    AccountProvider.create!(account: account, provider: pluggy_account)
+    Setting.stubs(:syncs_include_pending).returns(true)
+    pending_row = { "id" => "auth-A", "amount" => -80, "status" => "PENDING", "date" => 3.days.ago.iso8601, "description" => "Padaria" }
+    posted_row = { "id" => "post-B", "amount" => -80, "status" => "POSTED", "date" => Time.current.iso8601, "description" => "Farmácia" }
+
+    pluggy_account.update!(raw_transactions_payload: [ pending_row ])
+    PluggyAccount::Transactions::Processor.new(pluggy_account.reload).process
+    first = account.entries.find_by!(external_id: "auth-A")
+    first.update!(notes: "Pão")
+
+    pluggy_account.update!(raw_transactions_payload: [ posted_row, pending_row ])
+    PluggyAccount::Transactions::Processor.new(pluggy_account.reload).process
+
+    assert_equal [ "auth-A", "Pão" ], first.reload.values_at(:external_id, :notes)
+    assert_nil account.entries.find_by!(external_id: "post-B").notes
   end
 
   private

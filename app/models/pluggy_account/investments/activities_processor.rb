@@ -4,25 +4,19 @@
 # each tagged with its investment's "investmentId") as trades on the
 # investment's security.
 #
-# A brokerage reports its own cash ledger (deposits, withdrawals, income),
-# which other providers import as is. Pluggy investments hold no cash: a
-# purchase is paid from, and a redemption paid to, an account elsewhere,
-# usually the bank's checking account. So every trade comes with the cash
-# entries a brokerage would have reported, labelled the same way: a
-# Contribution brings a purchase's money in, a Withdrawal takes a
-# redemption's out. The account's cash stays at zero on every date, and Sure
-# classifies and pairs those entries with the checking account's side like
-# any other provider's (an investment contribution, or a transfer).
+# Pluggy investments hold no cash, so each trade's money is paid from, or to,
+# an account elsewhere. The cash every imported trade moved is kept in
+# #movements, for PluggyAccount::Investments::CashRouter to book and settle.
 #
 # A fixed-income title that matures and is reapplied the same day comes as a
 # SELL of the old position and a BUY of a new one for the same money. No
-# cash left the bank, so that pair books its two trades and no cash entries
+# cash left the bank, so that pair books its two trades and moves no cash
 # (#reinvestment_pairs), as Sharesight books no offset for a movement that
 # nets to zero.
 #
 # Some fixed-income positions come with no BUY at all, though they report
 # when and how much was applied. Such a position gets a synthetic purchase
-# (#import_synthetic_buys) so its application can be paired with the bank's
+# (#import_synthetic_buys) so its application can be settled with the bank's
 # side like any other; the first real BUY Pluggy sends later takes its
 # place (#adopt_synthetic_buys).
 #
@@ -40,12 +34,19 @@ class PluggyAccount::Investments::ActivitiesProcessor
 
   SOURCE = "pluggy"
   SELL_TYPES = %w[SELL AMORTIZATION].freeze
-  FIXED_INCOME = "FIXED_INCOME"
   SYNTHETIC_PREFIX = "synthetic-"
   REINVESTMENT_TOLERANCE = BigDecimal("0.01")
 
+  # The cash a trade moved, as its bank side shows it: positive for money
+  # that left the bank (a purchase), negative for money that reached it (a
+  # redemption). `key` is its cash entry's external id.
+  Movement = Data.define(:key, :date, :currency, :amount, :name, :extra)
+
+  attr_reader :movements
+
   def initialize(pluggy_account)
     @pluggy_account = pluggy_account
+    @movements = []
   end
 
   def process
@@ -122,14 +123,12 @@ class PluggyAccount::Investments::ActivitiesProcessor
       security, quantity, price = trade_terms(data, investment, gross)
       return false unless security
 
-      # The trade and its cash entry stand or fall together.
-      Account.transaction do
-        import_cash(data, :in, amount: -gross, label: "Contribution", investment:, date:, currency:) unless reinvested || keep_paired_cash?(data, gross)
-        import_adapter.import_trade(
-          external_id: data[:id].to_s, source: SOURCE, security:, quantity:, price:, amount: gross,
-          currency:, date:, name: investment_name(investment), activity_label: reinvested ? "Reinvestment" : "Buy"
-        )
-      end
+      entry = import_adapter.import_trade(
+        external_id: data[:id].to_s, source: SOURCE, security:, quantity:, price:, amount: gross,
+        currency:, date:, name: investment_name(investment), activity_label: reinvested ? "Reinvestment" : "Buy"
+      )
+      move_cash(data, :in, amount: gross, investment:, date:, currency:) unless reinvested || keep_paired_cash?(data, gross)
+      entry
     end
 
     # A redemption books what reached the holder; the expenses withheld are the
@@ -141,24 +140,18 @@ class PluggyAccount::Investments::ActivitiesProcessor
       # Zero, not nil, when nothing was withheld: nil keeps the fee an earlier
       # version of the movement had.
       fee = [ gross - net, 0 ].max
-      Account.transaction do
-        import_adapter.import_trade(
-          external_id: data[:id].to_s, source: SOURCE, security:, quantity: -quantity, price:, amount: -net,
-          fee:, currency:, date:, name: investment_name(investment), activity_label: "Sell"
-        )
-        # A brokerage withdrawal no transfer explains counts as spending. A
-        # Pluggy investment's redemption always goes to an account, never to
-        # spending, so until it is paired it is a funds movement: a bank may
-        # pay several redemptions in one credit, which no pair can match.
-        import_cash(data, :out, amount: net, label: "Withdrawal", investment:, date:, currency:, kind: "funds_movement") unless reinvested
-      end
+      entry = import_adapter.import_trade(
+        external_id: data[:id].to_s, source: SOURCE, security:, quantity: -quantity, price:, amount: -net,
+        fee:, currency:, date:, name: investment_name(investment), activity_label: "Sell"
+      )
+      move_cash(data, :out, amount: -net, investment:, date:, currency:) unless reinvested
+      entry
     end
 
-    def import_cash(data, direction, amount:, label:, investment:, date:, currency:, kind: nil, extra: nil)
-      import_adapter.import_transaction(
-        external_id: "#{data[:id]}:#{direction}", source: SOURCE, amount:, currency:, date:,
-        name: investment_name(investment), investment_activity_label: label, kind:, extra:
-      )
+    # Recorded only once the trade is in, so a trade that fails leaves no
+    # cash entry behind.
+    def move_cash(data, direction, amount:, investment:, date:, currency:, extra: nil)
+      @movements << Movement.new(key: "#{data[:id]}:#{direction}", date:, currency:, amount:, name: investment_name(investment), extra:)
     end
 
     # A fixed-income position Pluggy lists with no purchase of its own, read
@@ -177,15 +170,14 @@ class PluggyAccount::Investments::ActivitiesProcessor
         data = { id: synthetic_id(investment), investmentId: investment[:id], quantity: purchase[:quantity], value: purchase[:price] }.with_indifferent_access
         currency = (investment[:currencyCode] || account.currency).to_s.upcase
         Account.transaction do
-          import_cash(data, :in, amount: -purchase[:amount], label: "Contribution", investment:, date: purchase[:date], currency:,
-                      extra: { "pluggy" => { "synthetic" => true } })
           entry = import_adapter.import_trade(
-            external_id: data[:id], source: SOURCE, security: resolve_security(security_ticker(investment), investment),
+            external_id: data[:id], source: SOURCE, security: resolve_security(security_key(investment), investment),
             quantity: purchase[:quantity], price: purchase[:price], amount: purchase[:amount], currency:, date: purchase[:date],
             name: investment_name(investment), activity_label: "Buy"
           )
           entry.trade.update!(extra: entry.trade.extra.merge("pluggy" => { "synthetic" => true }))
         end
+        move_cash(data, :in, amount: purchase[:amount], investment:, date: purchase[:date], currency:, extra: { "pluggy" => { "synthetic" => true } })
         true
       rescue => e
         Rails.logger.error "PluggyAccount::Investments::ActivitiesProcessor - #{e.class}: #{e.message} (synthetic purchase of #{investment[:id]})"
@@ -197,7 +189,7 @@ class PluggyAccount::Investments::ActivitiesProcessor
       return false if reported_purchase(investment).nil?
       return false if activities.any? { |a| a["investmentId"] == investment[:id] && (movement_type(a.with_indifferent_access) == "BUY" || a["type"].to_s.upcase.in?(SELL_TYPES)) }
 
-      security = resolve_security(security_ticker(investment), investment)
+      security = resolve_security(security_key(investment), investment)
       security.present? && !account.entries.where(source: SOURCE, entryable_type: "Trade")
         .where.not("entries.external_id LIKE ?", "#{SYNTHETIC_PREFIX}%")
         .joins("INNER JOIN trades ON trades.id = entries.entryable_id").exists?(trades: { security_id: security.id })
@@ -254,20 +246,26 @@ class PluggyAccount::Investments::ActivitiesProcessor
       "#{SYNTHETIC_PREFIX}#{investment[:id]}"
     end
 
-    def security_ticker(investment)
-      investment[:code] || investment[:isin] || investment[:id]
-    end
-
     # The investment's security, as HoldingsProcessor keys it, with the units
     # moved and their unit price. Pluggy's `value` is the unit price
-    # (quantity * value == amount); without units the movement is one unit at
-    # its amount.
+    # (quantity * value == amount). A movement without units is counted in
+    # the position's own: its amount over its unit price, else over the unit
+    # price the position has now, so its price stays comparable with the
+    # position's other prices. With no unit price anywhere it is one unit at
+    # its amount, as such a position itself is booked.
     def trade_terms(data, investment, gross)
-      security = resolve_security(security_ticker(investment), investment)
-      quantity = parse_decimal(data[:quantity])&.abs
-      quantity = 1 if quantity.nil? || quantity.zero?
-      price = parse_decimal(data[:value])&.abs || (gross / quantity)
-      [ security, quantity, price ]
+      security = resolve_security(security_key(investment), investment)
+      quantity = positive_decimal(data[:quantity])
+      price = positive_decimal(data[:value])
+      price ||= gross / quantity if quantity
+      price ||= positive_decimal(investment[:value])
+      quantity ||= price && gross.positive? ? gross / price : 1
+      [ security, quantity, price || gross / quantity ]
+    end
+
+    def positive_decimal(value)
+      decimal = parse_decimal(value)&.abs
+      decimal if decimal&.positive?
     end
 
     # Same-day reapplications of fixed income, by movement id (:sell or :buy).
@@ -317,10 +315,6 @@ class PluggyAccount::Investments::ActivitiesProcessor
     def reinvestable_buy?(data)
       movement_type(data.with_indifferent_access) == "BUY" && fixed_income?(investments_by_id[data[:investmentId]]) &&
         movement_day(data).present? && parse_decimal(data[:amount]).present?
-    end
-
-    def fixed_income?(investment)
-      investment.present? && investment["type"].to_s.upcase == FIXED_INCOME
     end
 
     # A position Pluggy reports as fully redeemed, or with nothing left in it.

@@ -27,6 +27,9 @@ class PluggyAccount::Processor
     else
       # Captured before the import, which can cross midnight.
       date = Date.current
+      # An account linked by hand can be in another currency, and rows are
+      # booked in the account's.
+      account.update!(currency: pluggy_account.currency) if pluggy_account.currency.present? && account.currency != pluggy_account.currency
       result = process_banking
       upsert_balance(date, transactions_ok: result[:transactions_ok])
       PluggyAccount::CardDetailsProcessor.new(pluggy_account).process
@@ -174,7 +177,9 @@ class PluggyAccount::Processor
     def process_investments
       date = Date.current
       failed_holdings = PluggyAccount::Investments::HoldingsProcessor.new(pluggy_account, date: date).process
-      counts = PluggyAccount::Investments::ActivitiesProcessor.new(pluggy_account).process
+      activities = PluggyAccount::Investments::ActivitiesProcessor.new(pluggy_account)
+      counts = activities.process
+      PluggyAccount::Investments::CashRouter.new(pluggy_account, activities.movements).route
       PluggyAccount::Investments::FixedIncomePricer.new(pluggy_account).price
       balance_error = upsert_investment_balance(date) if failed_holdings.to_i.zero?
       account.broadcast_sync_complete

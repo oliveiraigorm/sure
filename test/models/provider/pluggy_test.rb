@@ -23,6 +23,17 @@ class Provider::PluggyTest < ActiveSupport::TestCase
     Rails.cache = @original_cache
   end
 
+  test "a base URL that is not HTTPS is refused unless it is on this machine" do
+    configured = Rails.configuration.x.pluggy.base_url
+    Rails.configuration.x.pluggy.base_url = "http://pluggy.example.com"
+    assert_raises(Provider::Pluggy::ConfigurationError) { Provider::Pluggy.base_url }
+
+    Rails.configuration.x.pluggy.base_url = "http://localhost:4010"
+    assert_equal "http://localhost:4010", Provider::Pluggy.base_url
+  ensure
+    Rails.configuration.x.pluggy.base_url = configured
+  end
+
   test "auth_headers uses X-API-KEY not Bearer" do
     h = Provider::Pluggy.auth_headers(api_key: "abc")
     assert_equal "abc", h["X-API-KEY"]
@@ -229,6 +240,23 @@ class Provider::PluggyTest < ActiveSupport::TestCase
     assert Provider::Pluggy.delete_item(item_id: "abc", client_id: "c", client_secret: "s")
   end
 
+  test "a delete Pluggy answers with 204 and no body succeeds" do
+    Provider::Pluggy.stubs(:api_key).returns("key")
+    Provider::Pluggy.stubs(:delete).returns(stub(code: 204, parsed_response: nil))
+
+    assert Provider::Pluggy.delete_item(item_id: "abc", client_id: "c", client_secret: "s")
+  end
+
+  test "a success whose body is not JSON fails instead of reading as an empty page" do
+    Provider::Pluggy.stubs(:api_key).returns("key")
+    Provider::Pluggy.stubs(:get).returns(stub(code: 200, parsed_response: "<html>gateway</html>"))
+
+    error = assert_raises(Provider::Pluggy::Error) do
+      Provider::Pluggy.page_transactions(account_id: "ac", after: "cursor1", client_id: "c", client_secret: "s", date_from: nil, date_to: nil)
+    end
+    assert_equal :fetch_failed, error.error_type
+  end
+
   # Task 4: page-based loop. Stubs return indifferent-access pages so nested
   # account hashes mirror the real `parsed` contract (with_indifferent_access
   # recurses into arrays -> result hashes are symbol-accessible).
@@ -317,7 +345,7 @@ class Provider::PluggyTest < ActiveSupport::TestCase
     assert_nil Provider::Pluggy.send(:normalize_transactions_cursor, "https://api.pluggy.ai/v2/transactions?accountId=x")
   end
 
-  # Task 6: investments + investment transactions (page loop via shared paged).
+  # Investments: a page loop through the shared `paged`.
   # Stubs indifferent-access so nested hashes are symbol-accessible (real contract).
   test "get_investments loops pages item-scoped" do
     page1 = { "page" => 1, "totalPages" => 2, "results" => [ { "id" => "inv1", "code" => "PETR4" } ] }.with_indifferent_access
@@ -326,15 +354,6 @@ class Provider::PluggyTest < ActiveSupport::TestCase
     Provider::Pluggy.stubs(:send_with_auth).with(:get, "/investments", client_id: "c", client_secret: "s", query: { itemId: "it", page: 2, pageSize: 500 }).returns(page2)
     inv = Provider::Pluggy.get_investments(item_id: "it", client_id: "c", client_secret: "s")
     assert_equal %w[inv1 inv2], inv.map { |i| i[:id] }
-  end
-
-  test "get_bills loops pages for one card" do
-    page1 = { "page" => 1, "totalPages" => 2, "results" => [ { "id" => "bill-1" } ] }.with_indifferent_access
-    page2 = { "page" => 2, "totalPages" => 2, "results" => [ { "id" => "bill-2" } ] }.with_indifferent_access
-    Provider::Pluggy.stubs(:send_with_auth).with(:get, "/bills", client_id: "c", client_secret: "s", query: { accountId: "card", page: 1, pageSize: 500 }).returns(page1)
-    Provider::Pluggy.stubs(:send_with_auth).with(:get, "/bills", client_id: "c", client_secret: "s", query: { accountId: "card", page: 2, pageSize: 500 }).returns(page2)
-    bills = Provider::Pluggy.get_bills(account_id: "card", client_id: "c", client_secret: "s")
-    assert_equal %w[bill-1 bill-2], bills.map { |b| b[:id] }
   end
 
   test "get_loans loops pages item-scoped" do
@@ -363,5 +382,14 @@ class Provider::PluggyTest < ActiveSupport::TestCase
       .returns({ "results" => [], "next" => nil }.with_indifferent_access)
 
     assert_equal [], Provider::Pluggy.get_investment_transactions(investment_id: "inv1", client_id: "c", client_secret: "s")
+  end
+
+  test "get_bills loops pages for one card" do
+    page1 = { "page" => 1, "totalPages" => 2, "results" => [ { "id" => "bill-1" } ] }.with_indifferent_access
+    page2 = { "page" => 2, "totalPages" => 2, "results" => [ { "id" => "bill-2" } ] }.with_indifferent_access
+    Provider::Pluggy.stubs(:send_with_auth).with(:get, "/bills", client_id: "c", client_secret: "s", query: { accountId: "card", page: 1, pageSize: 500 }).returns(page1)
+    Provider::Pluggy.stubs(:send_with_auth).with(:get, "/bills", client_id: "c", client_secret: "s", query: { accountId: "card", page: 2, pageSize: 500 }).returns(page2)
+    bills = Provider::Pluggy.get_bills(account_id: "card", client_id: "c", client_secret: "s")
+    assert_equal %w[bill-1 bill-2], bills.map { |b| b[:id] }
   end
 end

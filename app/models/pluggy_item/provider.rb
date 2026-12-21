@@ -20,10 +20,6 @@ class PluggyItem::Provider
     Provider::Pluggy.get_account_transactions(account_id:, client_id:, client_secret:, **opts)
   end
 
-  def get_bills(account_id:)
-    Provider::Pluggy.get_bills(account_id:, client_id:, client_secret:)
-  end
-
   def get_loans
     Provider::Pluggy.get_loans(item_id:, client_id:, client_secret:)
   end
@@ -34,6 +30,10 @@ class PluggyItem::Provider
 
   def get_investment_transactions(investment_id:, date_from: nil)
     Provider::Pluggy.get_investment_transactions(investment_id:, client_id:, client_secret:, date_from:)
+  end
+
+  def get_bills(account_id:)
+    Provider::Pluggy.get_bills(account_id:, client_id:, client_secret:)
   end
 
   def get_item

@@ -90,6 +90,24 @@ class PluggyItemTest < ActiveSupport::TestCase
     assert_not item.reconnectable?
   end
 
+  test "an investment account is processed after the connection's bank accounts" do
+    item = pluggy_items(:one)
+    family = item.family
+    link = ->(account_id, account_type, accountable) do
+      pluggy_account = item.pluggy_accounts.create!(account_id: account_id, name: account_id, account_type: account_type, currency: "BRL")
+      AccountProvider.create!(account: family.accounts.create!(name: account_id, balance: 0, currency: "BRL", accountable: accountable), provider: pluggy_account)
+      pluggy_account
+    end
+    container = link.call("inv-1", "INVESTMENT", Investment.new)
+    checking = link.call("acc-1", "BANK", Depository.new)
+    processed = []
+    PluggyAccount::Processor.stubs(:new).with { |pluggy_account| processed << pluggy_account.id }.returns(stub(process: {}))
+
+    item.process_accounts
+
+    assert_operator processed.index(checking.id), :<, processed.index(container.id)
+  end
+
   test "client_user_id is stable and family-scoped" do
     item = pluggy_items(:one)
     assert_equal "pluggy_#{item.family_id}", item.client_user_id
@@ -130,13 +148,13 @@ class PluggyItemTest < ActiveSupport::TestCase
     assert_nil PluggyItem.new(pluggy_item_id: "   ").pluggy_item_id
   end
 
-  test "a default-named connection takes its bank's name and its owner's first name" do
+  test "a default-named connection takes its bank's name, whoever added it" do
     item = pluggy_items(:one)
     item.update!(name: I18n.t("pluggy_items.default_connection_name", locale: :"pt-BR"), owner: users(:family_admin), institution_name: "Itaú")
 
     item.name_after_institution!
 
-    assert_equal "Itaú · #{users(:family_admin).first_name}", item.reload.name
+    assert_equal "Itaú", item.reload.name
   end
 
   test "a connection without an owner takes only its bank's name" do
@@ -176,5 +194,18 @@ class PluggyItemTest < ActiveSupport::TestCase
       item.assign_attributes(status: :requires_update, consent_expires_at: 1.day.ago, upstream_updated_at: 10.days.ago)
       assert_nil item.connection_warning
     end
+  end
+
+  test "an account sync that cannot be scheduled is captured and the others go on" do
+    item = pluggy_items(:one)
+    account = accounts(:depository)
+    AccountProvider.create!(account: account, provider: item.pluggy_accounts.first)
+    Account.any_instance.stubs(:sync_later).raises(StandardError, "queue down")
+
+    results = nil
+    assert_difference -> { DebugLogEntry.where(provider_key: "pluggy", level: "error", account: account).count }, +1 do
+      results = item.reload.schedule_account_syncs
+    end
+    assert_equal [ { account_id: account.id, success: false, error: "queue down" } ], results
   end
 end
