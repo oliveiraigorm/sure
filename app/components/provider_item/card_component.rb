@@ -107,7 +107,7 @@ class ProviderItem::CardComponent < ApplicationComponent
   # shows its `warnings.<code>.title` and `.description`. Nil when the
   # connection needs nothing.
   def attention
-    if item.try(:requires_update?)
+    if item.try(:credentials_update_required?) || item.try(:requires_update?)
       title = card_t("requires_update", default: nil)
       return { title: title, description: card_t("requires_update_description", default: nil) } if title
     end

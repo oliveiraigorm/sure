@@ -58,6 +58,16 @@
 
         <% if Current.user&.admin? %>
           <div class="flex items-center gap-2">
+            <% if item.credentials_update_required? %>
+              <%= render DS::Link.new(
+                text: card_t("update_credentials"),
+                icon: "refresh-cw",
+                variant: "secondary",
+                href: helpers.settings_providers_path,
+                frame: "_top"
+              ) %>
+            <% end %>
+
             <% if Rails.env.development? %>
               <%= helpers.icon(
                 "refresh-cw",
