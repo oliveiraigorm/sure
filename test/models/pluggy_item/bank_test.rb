@@ -26,6 +26,10 @@ class PluggyItem::BankTest < ActiveSupport::TestCase
     )
   end
 
+  test "Sofisa's code names Sofisa Direto's domain" do
+    assert_equal "sofisadireto.com.br", PluggyItem::Bank.institution_attributes_for([ { "bankData" => { "transferNumber" => "637/0001/12345-6" } } ])[:institution_domain]
+  end
+
   test "names no bank when no code is listed" do
     assert_nil PluggyItem::Bank.institution_attributes_for([ { "bankData" => { "transferNumber" => "999/0001/1-1" } }, { "type" => "CREDIT" } ])
     assert_nil PluggyItem::Bank.institution_attributes_for([])

@@ -24,7 +24,10 @@ class Rule::ActionExecutor::SetAsTransferOrPayment < Rule::ActionExecutor
 
     count_modified_resources(scope) do |txn|
       entry = txn.entry
-      unless txn.transfer?
+      # A provider can import a leg already marked as a transfer (Pluggy's
+      # fixed-income movements arrive as funds_movement) with no Transfer
+      # record. Only a leg that is in a Transfer is left alone.
+      unless txn.transfer.present?
         transfer = build_transfer(target_account, entry)
         Transfer.transaction do
           transfer.save!

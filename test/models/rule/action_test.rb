@@ -582,6 +582,29 @@ class Rule::ActionTest < ActiveSupport::TestCase
     assert_equal "Mine\nReimbursable", @txn1.reload.entry.notes
   end
 
+  # A provider can import a leg already marked funds_movement, with no Transfer.
+  test "set as transfer links a leg imported as a transfer but not in one" do
+    target = @family.accounts.create!(name: "Fixed income", balance: 0, currency: "USD", accountable: Depository.new)
+    @txn1.update!(kind: "funds_movement")
+    assert_nil @txn1.reload.transfer
+
+    Rule::Action.new(rule: @transaction_rule, action_type: "set_as_transfer_or_payment", value: target.id)
+                .apply(Transaction.where(id: @txn1.id))
+
+    transfer = Transfer.find_by!(outflow_transaction_id: @txn1.id)
+    assert_equal target, transfer.inflow_transaction.entry.account
+  end
+
+  test "set as transfer leaves a leg that is already in a transfer alone" do
+    target = @family.accounts.create!(name: "Fixed income", balance: 0, currency: "USD", accountable: Depository.new)
+    action = Rule::Action.new(rule: @transaction_rule, action_type: "set_as_transfer_or_payment", value: target.id)
+    action.apply(Transaction.where(id: @txn1.id))
+
+    assert_no_difference [ "Transfer.count", "Entry.count" ] do
+      action.apply(Transaction.where(id: @txn1.id))
+    end
+  end
+
   test "set as transfer into a pledged account resolves the pledge" do
     investment = accounts(:investment)
     pledge = open_transfer_pledge(investment, amount: 100)

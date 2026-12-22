@@ -36,6 +36,7 @@ class PluggyItem::Bank
     "422" => [ "Safra", "safra.com.br", 629 ],
     "536" => [ "Neon", "neon.com.br", 689 ],
     "623" => [ "Banco Pan", "bancopan.com.br", 657 ],
+    "637" => [ "Sofisa", "sofisadireto.com.br", nil ],
     "748" => [ "Sicredi", "sicredi.com.br", 661 ],
     "756" => [ "Sicoob", "sicoob.com.br", nil ]
   }.freeze
