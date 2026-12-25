@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_21_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_25_140000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -2941,6 +2941,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_21_120000) do
     t.boolean "full_resync_requested", default: false, null: false
     t.uuid "parent_id"
     t.datetime "pending_at"
+    t.integer "post_sync_descendants_count"
     t.string "status", default: "pending"
     t.text "sync_stats"
     t.uuid "syncable_id", null: false
