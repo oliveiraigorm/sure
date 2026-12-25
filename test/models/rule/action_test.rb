@@ -582,6 +582,28 @@ class Rule::ActionTest < ActiveSupport::TestCase
     assert_equal "Mine\nReimbursable", @txn1.reload.entry.notes
   end
 
+  test "set as transfer links a leg a provider imported as a transfer without its other side" do
+    target = @family.accounts.create!(name: "Savings", balance: 0, currency: "USD", accountable: Depository.new)
+    @txn1.update!(kind: "funds_movement")
+
+    assert_equal 1, apply_set_as_transfer(target, @txn1)
+
+    transfer = @txn1.reload.transfer_as_outflow
+    assert transfer.confirmed?
+    assert_equal target, transfer.inflow_transaction.entry.account
+    assert_equal(-100, transfer.inflow_transaction.entry.amount)
+  end
+
+  test "set as transfer leaves a leg already in a transfer as it is" do
+    target = @family.accounts.create!(name: "Savings", balance: 0, currency: "USD", accountable: Depository.new)
+    other = @family.accounts.create!(name: "Other savings", balance: 0, currency: "USD", accountable: Depository.new)
+    apply_set_as_transfer(target, @txn1, @txn2)
+
+    assert_no_difference [ "Transfer.count", "Entry.count" ] do
+      apply_set_as_transfer(other, @txn1, @txn2)
+    end
+  end
+
   test "set as transfer into a pledged account resolves the pledge" do
     investment = accounts(:investment)
     pledge = open_transfer_pledge(investment, amount: 100)
@@ -930,4 +952,10 @@ class Rule::ActionTest < ActiveSupport::TestCase
 
     assert action.valid?, action.errors.full_messages.to_sentence
   end
+
+  private
+    def apply_set_as_transfer(target, *transactions)
+      Rule::Action.new(rule: @transaction_rule, action_type: "set_as_transfer_or_payment", value: target.id)
+                  .apply(Transaction.where(id: transactions.map(&:id)))
+    end
 end
