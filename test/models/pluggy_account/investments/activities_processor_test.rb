@@ -264,7 +264,157 @@ class PluggyAccount::Investments::ActivitiesProcessorTest < ActiveSupport::TestC
     assert_equal 50050, trade_entry("buy-1").amount
   end
 
+  test "movements before the connection's history start are not imported, and what was held then opens the position" do
+    history_payload
+
+    process
+
+    opening = trade_entry("opening-inv-cdb")
+    assert_equal Date.new(2026, 9, 14), opening.date
+    assert_equal 600, opening.trade.qty, "bought 1000, sold 400 before the start"
+    assert_operator opening.trade.price, :>, 1.0
+    assert_operator opening.trade.price, :<, 1.2
+    assert_in_delta opening.trade.qty * opening.trade.price, opening.amount, 0.001
+    assert_not @account.entries.exists?(external_id: %w[buy-old sell-old buy-old:in sell-old:out])
+    assert_equal(-100, trade_entry("sell-new").trade.qty)
+    assert_equal [ "sell-new:out" ], cash_entries.map(&:external_id), "the opening position moves no cash"
+
+    assert_no_difference("Entry.count") { process }
+  end
+
+  test "a position held at the start with no movement since keeps the hand-kept history flat, only with its opening trade" do
+    hand_kept_history
+    travel_to Time.zone.local(2026, 12, 15, 12) do
+      held_payload
+      sync_investments
+
+      assert_equal Date.new(2026, 9, 14), trade_entry("opening-inv-cdb").date
+      assert_equal [ 650 ], hand_kept_balances, "flat between the hand-typed points"
+
+      trade_entry("opening-inv-cdb").destroy!
+      sync_investments # no longer a full snapshot, so it is not booked again
+      assert_operator hand_kept_balances.size, :>, 1, "without it the position reaches back over them"
+    end
+  end
+
+  test "a position with movements on both sides of the start keeps the hand-kept history flat" do
+    hand_kept_history
+    travel_to Time.zone.local(2026, 12, 15, 12) do
+      history_payload
+      sync_investments
+
+      assert_equal [ 650 ], hand_kept_balances
+    end
+  end
+
+  test "a listed share held at the start opens with the units left by the later movements" do
+    security = Security.create!(ticker: "TEST3", exchange_operating_mic: "BVMF", name: "Test share")
+    Security::Resolver.any_instance.stubs(:resolve).returns(security)
+    @pluggy_item.update!(sync_start_date: "2026-09-15")
+    @container.update!(activities_fetch_pending: true, raw_holdings_payload: [
+      { "id" => "inv-cdb", "name" => "Test share", "code" => "TEST3", "type" => "EQUITY", "currencyCode" => "BRL", "quantity" => 120, "value" => 12, "balance" => 1440, "amount" => 1440 }
+    ], raw_activities_payload: [
+      movement("buy-old", "BUY", date: "2026-02-10", quantity: 100, value: 10, amount: 1000, net: 1000),
+      movement("buy-new", "BUY", date: "2026-11-10", quantity: 20, value: 11, amount: 220, net: 220)
+    ])
+
+    process
+
+    opening = trade_entry("opening-inv-cdb")
+    assert_equal [ 100, security ], [ opening.trade.qty, opening.trade.security ]
+    assert_equal 20, trade_entry("buy-new").trade.qty
+    assert_equal [ "buy-new:in" ], cash_entries.map(&:external_id)
+  end
+
+  test "a position bought after the start, or sold out before it, has no opening trade" do
+    held_payload
+    @container.update!(raw_holdings_payload: [ @container.raw_holdings_payload.first.merge("purchaseDate" => "2026-11-03T03:00:00.000Z") ],
+      raw_activities_payload: [ movement("buy-new", "BUY", date: "2026-11-03", quantity: 500, value: 1.0, amount: 500, net: 500) ])
+    process
+    assert_equal [ "buy-new" ], trade_ids
+
+    @container.update!(raw_holdings_payload: [ { "id" => "inv-gone", "name" => "CDB", "type" => "FIXED_INCOME", "currencyCode" => "BRL", "quantity" => 0, "value" => 1.1, "status" => "TOTAL_WITHDRAWAL" } ],
+      raw_activities_payload: [ movement("buy-gone", "BUY", date: "2026-01-14", quantity: 10, value: 1.0, amount: 10, net: 10).merge("investmentId" => "inv-gone") ])
+    process
+    assert_equal [ "buy-new" ], trade_ids
+  end
+
+  test "an incomplete snapshot books no opening trade" do
+    held_payload
+    @container.update!(activities_fetch_pending: false)
+
+    assert_no_difference("Entry.count") { process }
+  end
+
+  test "Pluggy trades already booked before the start are kept and stand in for the opening one until removed" do
+    history_payload(start: nil)
+    process
+    @pluggy_item.update!(sync_start_date: "2026-09-15")
+    @container.reload
+
+    assert_no_difference("Entry.count") { process }
+
+    @account.entries.where(source: "pluggy", date: ...Date.new(2026, 9, 15)).find_each(&:destroy!)
+    process
+    assert_equal 600, trade_entry("opening-inv-cdb").trade.qty
+  end
+
+  test "a Pluggy trade on the eve of the start also stands in for the opening one" do
+    @container.update!(activities_fetch_pending: true, raw_activities_payload: [
+      movement("buy-eve", "BUY", date: "2026-09-14", quantity: 500, value: 1.0, amount: 500, net: 500)
+    ], raw_holdings_payload: [ { "id" => "inv-cdb", "name" => "CDB Banco", "type" => "FIXED_INCOME", "currencyCode" => "BRL", "quantity" => 500, "value" => 1.1 } ])
+    process
+    @pluggy_item.update!(sync_start_date: "2026-09-15")
+    @container.reload
+
+    assert_no_difference("Entry.count") { process }
+  end
+
   private
+
+    def held_payload
+      @pluggy_item.update!(sync_start_date: "2026-09-15")
+      @container.update!(activities_fetch_pending: true, raw_holdings_payload: [
+        { "id" => "inv-cdb", "name" => "CDB Banco", "type" => "FIXED_INCOME", "subtype" => "CDB", "currencyCode" => "BRL", "status" => "ACTIVE",
+          "quantity" => 500, "value" => 1.4, "balance" => 700, "amount" => 700, "amountOriginal" => 500, "purchaseDate" => "2026-01-14T03:00:00.000Z" }
+      ], raw_activities_payload: [
+        movement("buy-old", "BUY", date: "2026-01-14", quantity: 500, value: 1.0, amount: 500, net: 500)
+      ])
+    end
+
+    # An account kept by hand until the start: a purchase between two typed
+    # balances, the second on the eve of the start.
+    def hand_kept_history
+      @account.entries.create!(name: "Purchase", date: "2026-05-20", amount: -650, currency: "BRL", entryable: Transaction.new)
+      [ [ "2026-04-10", 0 ], [ "2026-09-14", 650 ] ].each do |date, amount|
+        @account.entries.create!(name: "Balance", date: date, amount: amount, currency: "BRL", entryable: Valuation.new(kind: "reconciliation"))
+      end
+    end
+
+    def sync_investments
+      PluggyAccount::Processor.new(@container).send(:process_investments)
+      Balance::Materializer.new(@account.reload, strategy: :reverse).materialize_balances
+    end
+
+    def hand_kept_balances
+      @account.balances.where(currency: "BRL", date: Date.new(2026, 5, 21)..Date.new(2026, 9, 13)).pluck(:balance).map(&:to_i).uniq
+    end
+
+    def trade_ids
+      @account.entries.where(entryable_type: "Trade").order(:date).pluck(:external_id)
+    end
+
+    def history_payload(start: "2026-09-15")
+      @pluggy_item.update!(sync_start_date: start)
+      @container.update!(activities_fetch_pending: true, raw_holdings_payload: [
+        { "id" => "inv-cdb", "name" => "CDB Banco", "type" => "FIXED_INCOME", "subtype" => "CDB", "currencyCode" => "BRL", "status" => "ACTIVE",
+          "quantity" => 500, "value" => 1.2, "balance" => 600, "amount" => 600, "amountOriginal" => 500, "purchaseDate" => "2026-01-14T03:00:00.000Z" }
+      ], raw_activities_payload: [
+        movement("buy-old", "BUY", date: "2026-01-14", quantity: 1000, value: 1.0, amount: 1000, net: 1000),
+        movement("sell-old", "SELL", date: "2026-05-01", quantity: 400, value: 1.05, amount: 420, net: 420),
+        movement("sell-new", "SELL", date: "2026-11-01", quantity: 100, value: 1.15, amount: 115, net: 115)
+      ])
+    end
 
     # The movements become trades, and the router books the cash they moved.
     def process

@@ -35,6 +35,7 @@ class PluggyAccount::Investments::ActivitiesProcessor
   SOURCE = "pluggy"
   SELL_TYPES = %w[SELL AMORTIZATION].freeze
   SYNTHETIC_PREFIX = "synthetic-"
+  OPENING_PREFIX = "opening-"
   REINVESTMENT_TOLERANCE = BigDecimal("0.01")
 
   # The cash a trade moved, as its bank side shows it: positive for money
@@ -55,7 +56,9 @@ class PluggyAccount::Investments::ActivitiesProcessor
 
     adopt_synthetic_buys
     activities.each do |activity|
-      if process_activity(activity.with_indifferent_access, reinvested: reinvestment_pairs.key?(activity["id"].to_s))
+      if before_history_start?(activity)
+        counts[:skipped] += 1
+      elsif process_activity(activity.with_indifferent_access, reinvested: reinvestment_pairs.key?(activity["id"].to_s))
         counts[:trades] += 1
       else
         counts[:skipped] += 1
@@ -66,6 +69,7 @@ class PluggyAccount::Investments::ActivitiesProcessor
     end
     remove_reinvested_cash
     counts[:trades] += import_synthetic_buys
+    counts[:trades] += import_opening_positions
     counts
   end
 
@@ -187,6 +191,7 @@ class PluggyAccount::Investments::ActivitiesProcessor
 
     def synthetic_buy_needed?(investment)
       return false if reported_purchase(investment).nil?
+      return false if history_start && reported_purchase(investment)[:date] < history_start
       return false if activities.any? { |a| a["investmentId"] == investment[:id] && (movement_type(a.with_indifferent_access) == "BUY" || a["type"].to_s.upcase.in?(SELL_TYPES)) }
 
       security = resolve_security(security_key(investment), investment)
@@ -240,6 +245,92 @@ class PluggyAccount::Investments::ActivitiesProcessor
     def fixed_income_investments
       Array(@pluggy_account.raw_holdings_payload).select { |investment| investment.is_a?(Hash) && fixed_income?(investment) && investment["id"].present? }
         .map(&:with_indifferent_access)
+    end
+
+    # The connection's history start (PluggyItem#history_start_date): the
+    # account's history before it was kept by hand, purchases and redemptions
+    # included, so Pluggy's movements before it would count the money twice.
+    def history_start
+      @pluggy_account.pluggy_item&.history_start_date
+    end
+
+    def before_history_start?(data)
+      day = movement_day(data.with_indifferent_access)
+      history_start.present? && day.present? && day < history_start
+    end
+
+    # The units already held when Pluggy's history starts, as one trade on the
+    # day before it, under "opening-<investment id>". Without it the position
+    # would reach back over the history kept by hand, revaluing it every day.
+    # It has no cash entry: the money was already in the account, and the
+    # balance kept by hand for that day holds it. Counted back from today's
+    # units, so only from a snapshot read in full, and only once: the price
+    # booked first stays. An investment that still has Pluggy trades from
+    # before the start keeps those instead, until they are removed.
+    def import_opening_positions
+      return 0 unless history_start && @pluggy_account.activities_fetch_pending?
+
+      investments_by_id.values.count do |investment|
+        investment = investment.with_indifferent_access
+        import_opening_position(investment)
+      rescue => e
+        Rails.logger.error "PluggyAccount::Investments::ActivitiesProcessor - #{e.class}: #{e.message} (opening position of #{investment[:id]})"
+        false
+      end
+    end
+
+    def import_opening_position(investment)
+      external_id = "#{OPENING_PREFIX}#{investment[:id]}"
+      return false if investment[:id].blank? || account.entries.exists?(source: SOURCE, external_id: external_id)
+
+      own = activities.map(&:with_indifferent_access).select { |a| a[:investmentId] == investment[:id] }
+      later, earlier = own.partition { |a| !before_history_start?(a) }
+      purchase = reported_purchase(investment)
+      return false if earlier.empty? && (purchase.nil? || purchase[:date] >= history_start)
+
+      units = parse_decimal(investment[:quantity]).to_d - later.sum(0.to_d) { |a| signed_units(a, investment) }
+      return false unless units.positive?
+
+      security = resolve_security(security_key(investment), investment)
+      return false if security.nil? || earlier_trades?(security)
+
+      price = opening_price(investment, earlier, later, purchase)
+      return false unless price&.positive?
+
+      import_adapter.import_trade(
+        external_id:, source: SOURCE, security:, quantity: units, price:, amount: (units * price).round(4),
+        currency: (investment[:currencyCode] || account.currency).to_s.upcase, date: history_start - 1,
+        name: investment_name(investment), activity_label: "Buy"
+      )
+      true
+    end
+
+    def signed_units(data, investment)
+      units = trade_terms(data, investment, parse_decimal(data[:amount]).to_d.abs)[1]
+      case movement_type(data)
+      when "BUY" then units
+      when *SELL_TYPES then -units
+      else 0
+      end
+    end
+
+    def earlier_trades?(security)
+      account.trades.joins(:entry).where(security: security)
+        .where(entries: { source: SOURCE, date: ...history_start })
+        .where.not("entries.external_id LIKE ?", "#{OPENING_PREFIX}%").exists?
+    end
+
+    # The unit price on the opening day, on the constant rate that joins the
+    # last price known before it to the first one after (as FixedIncomePricer).
+    def opening_price(investment, earlier, later, purchase)
+      day = history_start - 1
+      priced = ->(rows) { rows.filter_map { |a| (price = positive_decimal(a[:value])) && [ movement_day(a), price ] } }
+      from = priced.call(earlier).max_by(&:first) || (purchase && [ purchase[:date], purchase[:price] ])
+      to = priced.call(later).min_by(&:first)
+      to ||= (price = positive_decimal(investment[:value])) && [ Date.current, price ]
+      return (from || to)&.last if from.nil? || to.nil? || to[0] <= from[0]
+
+      (from[1] * (to[1] / from[1]).to_f**((day - from[0]).to_f / (to[0] - from[0]).to_i)).to_d.round(8)
     end
 
     def synthetic_id(investment)
